@@ -10,8 +10,6 @@ license = "MIT"
 # GUI Framework
 eframe = { version = "0.31", features = ["default"] }
 egui = "0.31"
-egui_extras = { version = "0.31", features = ["image"] }
-egui_plot = "0.31"
 
 # Video Processing
 ffmpeg-next = "8.1"
@@ -22,8 +20,6 @@ ndarray = "0.17"
 
 # Image handling
 image = "0.25"
-core-graphics = "0.23.2"
-core-foundation = "0.9.4"
 
 # Linear algebra (homography, Kalman filter)
 nalgebra = "0.33"
@@ -50,6 +46,12 @@ uuid = { version = "1.0", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 rfd = "0.15"          # Native file dialogs
 dirs = "5.0"
+
+# Live Watch screen capture. These crates link Apple frameworks and do not
+# compile on other operating systems (rustc error E0455).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.23.2"
+core-foundation = "0.9.4"
 
 [profile.release]
 opt-level = 3

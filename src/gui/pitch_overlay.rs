@@ -75,7 +75,7 @@ pub fn draw_pitch_overlay(
 }
 
 fn draw_pitch_lines_full(painter: &egui::Painter, rect: egui::Rect) {
-    let stroke = egui::Stroke::new(1.5, colors::PITCH_LINE);
+    let stroke = egui::Stroke::new(1.5_f32, colors::PITCH_LINE);
     let w = rect.width();
     let h = rect.height();
 

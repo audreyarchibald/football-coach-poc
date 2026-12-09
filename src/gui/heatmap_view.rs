@@ -96,7 +96,7 @@ pub fn draw_heatmap(ui: &mut egui::Ui, data: &HeatmapData, player_id: Option<u32
 /// Draw simplified pitch markings
 fn draw_pitch_lines(painter: &egui::Painter, rect: egui::Rect) {
     let stroke = egui::Stroke::new(
-        1.0,
+        1.0_f32,
         egui::Color32::from_rgba_premultiplied(255, 255, 255, 100),
     );
     let w = rect.width();

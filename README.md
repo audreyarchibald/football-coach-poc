@@ -1,5 +1,7 @@
 # Football Coach PoC — Tactical Analysis Desktop App
 
+[![CI](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml)
+
 A Rust-based desktop application for football (soccer) tactical analysis. Load a match clip, detect players and the ball via YOLO, track them across frames, and get coach-friendly insights including heatmaps, movement metrics, and pressing analysis.
 
 ## Features (PoC)
@@ -15,6 +17,7 @@ A Rust-based desktop application for football (soccer) tactical analysis. Load a
 - **Tactical Insights** — Rule-based text summaries for coaches
 - **Export** — JSON data export with full tracking + metrics
 - **Local Media Library** — Store original videos and render trimmed `.mp4` clips into a local app library
+- **Live Watch** — Capture a display or window and run detection on it. macOS only; on Linux and Windows the controls stay disabled and explain why
 
 ## Prerequisites
 
@@ -25,19 +28,34 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### 2. FFmpeg Development Libraries
 
+The video decoder links against the FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libavdevice`, `libswscale`, and `libswresample`). The Rust bindings are generated from the headers you install. FFmpeg 6.1, 7.1, and 8.1 work. FFmpeg 9 does not: it removed codec ids and fields that these bindings still use, and the build stops inside the video crate.
+
+You also need `g++` and `libclang` so those bindings can be generated and the ONNX runtime (a C++ library) can be linked, plus OpenSSL headers used while downloading that runtime, and the usual Linux GUI libraries.
+
 **macOS:**
 ```bash
-brew install ffmpeg pkg-config
+brew install ffmpeg@8 pkg-config
+export FFMPEG_DIR="$(brew --prefix ffmpeg@8)"
+export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PATH="$FFMPEG_DIR/bin:$PATH"
 ```
+Do not install the plain `ffmpeg` formula. Homebrew currently ships that as FFmpeg 9, and `ffmpeg@8` is not linked into the default search path. Xcode Command Line Tools supply `clang`. Live Watch uses this machine's screen-capture APIs and is available here.
 
 **Ubuntu/Debian:**
 ```bash
-sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev pkg-config
+sudo apt update
+sudo apt install -y \
+  pkg-config g++ libclang-dev libssl-dev \
+  libgtk-3-dev libxkbcommon-dev libwayland-dev \
+  libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev \
+  libavutil-dev libswresample-dev libswscale-dev
 ```
+Live Watch is not available on Linux. Loading a clip, detection, tracking, and the coach views are unchanged. Ubuntu 24.04's FFmpeg 6.1 packages are a known-good match for these bindings.
 
 **Windows:**
-Download FFmpeg shared libraries from https://github.com/BtbN/FFmpeg-Builds/releases
+Download FFmpeg 7.1 or 8.1 shared libraries (not FFmpeg 9) from https://github.com/BtbN/FFmpeg-Builds/releases
 and set `FFMPEG_DIR` environment variable to the extracted path.
+Live Watch is not available on Windows.
 
 ### 3. ONNX Runtime
 
@@ -154,6 +172,7 @@ Video File
 - **Manual homography** — Pitch corners must be set manually
 - **Simplified tracking** — Greedy matching, no Re-ID for occluded players
 - **No audio analysis** — Whistle/crowd analysis not implemented
+- **Live Watch is macOS-only** — Other platforms build and run, but screen capture is disabled and reports that it needs macOS
 - **Ball detection** — Small ball is hard to detect consistently with YOLO nano
 
 ## Future Improvements

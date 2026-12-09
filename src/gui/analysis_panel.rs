@@ -58,39 +58,47 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
 
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Live Watch").strong());
-            ui.add_enabled_ui(!app.live_mode.enabled, |ui| {
-                let selected_label = app
-                    .live_mode
-                    .sources
-                    .get(app.live_source_index)
-                    .map(|source| source.label.as_str())
-                    .unwrap_or("No source");
-                egui::ComboBox::from_id_salt("live_capture_source")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for (idx, source) in app.live_mode.sources.iter().enumerate() {
-                            ui.selectable_value(&mut app.live_source_index, idx, &source.label);
-                        }
+            if app.live_watch_supported {
+                ui.add_enabled_ui(!app.live_mode.enabled, |ui| {
+                    let selected_label = app
+                        .live_mode
+                        .sources
+                        .get(app.live_source_index)
+                        .map(|source| source.label.as_str())
+                        .unwrap_or("No source");
+                    egui::ComboBox::from_id_salt("live_capture_source")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (idx, source) in app.live_mode.sources.iter().enumerate() {
+                                ui.selectable_value(&mut app.live_source_index, idx, &source.label);
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label("Detect every N frames:");
+                        ui.add(egui::DragValue::new(&mut app.live_detection_stride).range(1..=10));
                     });
-                ui.horizontal(|ui| {
-                    ui.label("Detect every N frames:");
-                    ui.add(egui::DragValue::new(&mut app.live_detection_stride).range(1..=10));
                 });
-            });
 
-            let live = &app.live_mode.stats;
-            ui.label(
-                egui::RichText::new(format!(
-                    "Frames {} | Screen FPS {:.1} | Players {} | Tracked {} | Ball {}",
-                    live.frames_processed,
-                    live.inferred_fps,
-                    live.current_players_visible,
-                    live.current_tracked_players,
-                    if live.ball_visible { "seen" } else { "not seen" }
-                ))
-                .color(colors::TEXT_SECONDARY)
-                .small(),
-            );
+                let live = &app.live_mode.stats;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Frames {} | Screen FPS {:.1} | Players {} | Tracked {} | Ball {}",
+                        live.frames_processed,
+                        live.inferred_fps,
+                        live.current_players_visible,
+                        live.current_tracked_players,
+                        if live.ball_visible { "seen" } else { "not seen" }
+                    ))
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(crate::live_capture::UNSUPPORTED_MESSAGE)
+                        .color(colors::TEXT_SECONDARY)
+                        .small(),
+                );
+            }
 
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Library").strong());
@@ -1494,7 +1502,7 @@ fn draw_frame_cell(
                     painter.rect_stroke(
                         pr,
                         1.0,
-                        egui::Stroke::new(1.5, color),
+                        egui::Stroke::new(1.5_f32, color),
                         egui::StrokeKind::Outside,
                     );
                     if highlight.ball {
@@ -1502,7 +1510,7 @@ fn draw_frame_cell(
                         painter.circle_stroke(
                             pr.center(),
                             (pr.width().max(pr.height()) * 0.8).max(10.0),
-                            egui::Stroke::new(1.0, color.gamma_multiply(0.6)),
+                            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.6)),
                         );
                     }
                     continue;
@@ -1517,7 +1525,7 @@ fn draw_frame_cell(
                 };
 
                 let is_weakest = highlight.weakest_id == Some(track.track_id);
-                let stroke_w = if is_weakest { 2.5 } else { 1.25 };
+                let stroke_w = if is_weakest { 2.5_f32 } else { 1.25_f32 };
                 painter.rect_stroke(
                     pr,
                     1.0,
@@ -1528,7 +1536,7 @@ fn draw_frame_cell(
                     painter.rect_stroke(
                         pr.expand(3.0),
                         2.0,
-                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 200, 60)),
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 200, 60)),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -1549,7 +1557,7 @@ fn draw_frame_cell(
         painter.rect_stroke(
             rect,
             2.0,
-            egui::Stroke::new(1.0, colors::TEXT_SECONDARY),
+            egui::Stroke::new(1.0_f32, colors::TEXT_SECONDARY),
             egui::StrokeKind::Outside,
         );
     });

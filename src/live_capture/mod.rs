@@ -1,7 +1,14 @@
 use crate::video_processor::{VideoFrame, VideoInfo};
 use anyhow::Result;
-use image::imageops::FilterType;
 use std::time::Instant;
+
+/// Shown in the UI and returned by the capture API on non-macOS platforms.
+pub const UNSUPPORTED_MESSAGE: &str = "Live Watch is only available on macOS.";
+
+/// Screen capture is implemented with Core Graphics, which is macOS-only.
+pub fn supported() -> bool {
+    cfg!(target_os = "macos")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureTarget {
@@ -40,13 +47,16 @@ impl ScreenCapture {
 
         #[cfg(not(target_os = "macos"))]
         {
-            bail!("Live window capture is currently implemented only for macOS")
+            anyhow::bail!(UNSUPPORTED_MESSAGE)
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub fn capture_frame(&mut self) -> Result<(VideoInfo, VideoFrame)> {
         #[cfg(target_os = "macos")]
         {
+            use image::imageops::FilterType;
+
             let mut image = macos::capture_target(&self.target)?;
 
             if image.width() > self.max_width {
@@ -86,8 +96,39 @@ impl ScreenCapture {
 
         #[cfg(not(target_os = "macos"))]
         {
-            bail!("Live window capture is currently implemented only for macOS")
+            anyhow::bail!(UNSUPPORTED_MESSAGE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_watch_support_matches_the_operating_system() {
+        assert_eq!(supported(), cfg!(target_os = "macos"));
+
+        if supported() {
+            return;
+        }
+
+        let sources_err = ScreenCapture::available_sources()
+            .expect_err("non-macOS builds must refuse live capture")
+            .to_string();
+        assert!(
+            sources_err.contains("macOS"),
+            "expected a macOS-only error, got {sources_err}"
+        );
+
+        let frame_err = ScreenCapture::new(CaptureTarget::Display(1), 640)
+            .capture_frame()
+            .expect_err("non-macOS builds must refuse live frames")
+            .to_string();
+        assert!(
+            frame_err.contains("macOS"),
+            "expected a macOS-only error, got {frame_err}"
+        );
     }
 }
 
