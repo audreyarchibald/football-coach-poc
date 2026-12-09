@@ -37,10 +37,10 @@ pub enum TrackRole {
 
 /// Whether this track can carry the ball or press for a team.
 ///
-/// A detector-labelled referee has class name `"Referee"` and is out.
-/// Colour clustering leaves a different kit as [`TrackRole::Goalkeeper`] or
-/// [`TrackRole::Referee`] and those are out too. Anyone else named `"Player"`
-/// can take part; a missing colour label does not drop them.
+/// A detector-labelled referee or goalkeeper (`"Referee"` / `"Goalkeeper"`) is out.
+/// When the model has no such class, colour clustering can still leave a different kit as
+/// [`TrackRole::Goalkeeper`] or [`TrackRole::Referee`]. Anyone else named `"Player"` can
+/// take part; a missing colour label does not drop them.
 pub fn eligible_outfield_player(class_name: &str, role: Option<TrackRole>) -> bool {
     class_name == "Player" && !matches!(role, Some(TrackRole::Goalkeeper | TrackRole::Referee))
 }
@@ -297,7 +297,8 @@ pub fn compute_coach_metrics(
     dominant_areas: &HashMap<u32, PitchArea>,
 ) -> CoachMetrics {
     let color_signatures = collect_track_color_signatures(tracking, frames);
-    let (team_assignments, track_roles) = assign_teams(player_positions, &color_signatures);
+    let (mut team_assignments, mut track_roles) = assign_teams(player_positions, &color_signatures);
+    apply_detector_roles(tracking, &mut team_assignments, &mut track_roles);
     let team_shapes = compute_team_shapes(player_positions, &team_assignments);
     let frame_team_shapes =
         compute_frame_team_shapes(tracking, player_positions, &team_assignments);
@@ -416,6 +417,65 @@ fn assign_teams(
         track_roles.insert(track_id, role);
     }
     (team_assignments, track_roles)
+}
+
+/// Detector labels override jersey colour. A majority of `"Goalkeeper"` or `"Referee"`
+/// frames removes that track from both teams. `"Player"` frames keep the colour role,
+/// which is how a COCO model still drops a keeper in a different shirt.
+fn apply_detector_roles(
+    tracking: &TrackingResult,
+    team_assignments: &mut HashMap<u32, TeamId>,
+    track_roles: &mut HashMap<u32, TrackRole>,
+) {
+    let mut votes: HashMap<u32, HashMap<String, u32>> = HashMap::new();
+    for frame in &tracking.frame_tracks {
+        for track in &frame.tracks {
+            if matches!(
+                track.class_name.as_str(),
+                "Player" | "Goalkeeper" | "Referee"
+            ) {
+                *votes
+                    .entry(track.track_id)
+                    .or_default()
+                    .entry(track.class_name.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (track_id, counts) in votes {
+        let Some(label) = majority_detector_label(&counts) else {
+            continue;
+        };
+        match label {
+            "Goalkeeper" => {
+                team_assignments.remove(&track_id);
+                track_roles.insert(track_id, TrackRole::Goalkeeper);
+            }
+            "Referee" => {
+                team_assignments.remove(&track_id);
+                track_roles.insert(track_id, TrackRole::Referee);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn majority_detector_label(counts: &HashMap<String, u32>) -> Option<&str> {
+    let rank = |name: &str| match name {
+        "Goalkeeper" => 3,
+        "Referee" => 2,
+        "Player" => 1,
+        _ => 0,
+    };
+    counts
+        .iter()
+        .max_by(|left, right| {
+            left.1
+                .cmp(right.1)
+                .then_with(|| rank(left.0).cmp(&rank(right.0)))
+        })
+        .map(|(name, _)| name.as_str())
 }
 
 fn compute_team_shapes(
@@ -1326,6 +1386,81 @@ mod tests {
         assert_eq!(roles[&12], TrackRole::Referee);
         assert!(!teams.contains_key(&13));
         assert_eq!(roles[&13], TrackRole::Goalkeeper);
+    }
+
+    #[test]
+    fn detector_goalkeeper_and_referee_are_not_outfield_players() {
+        assert!(eligible_outfield_player("Player", None));
+        assert!(!eligible_outfield_player("Goalkeeper", None));
+        assert!(!eligible_outfield_player("Referee", None));
+        assert!(!eligible_outfield_player(
+            "Player",
+            Some(TrackRole::Goalkeeper)
+        ));
+        assert!(!eligible_outfield_player(
+            "Player",
+            Some(TrackRole::Referee)
+        ));
+    }
+
+    #[test]
+    fn detector_labels_override_a_jersey_team() {
+        use crate::detection::BBox;
+        use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
+
+        let tracked = |id: u32, name: &str| TrackedObject {
+            track_id: id,
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 20.0,
+            },
+            confidence: 0.9,
+            class_id: 0,
+            class_name: name.to_string(),
+            age: 1,
+            time_since_update: 0,
+            velocity: (0.0, 0.0),
+        };
+        let tracking = TrackingResult {
+            frame_tracks: vec![
+                FrameTracks {
+                    frame_index: 0,
+                    timestamp_secs: 0.0,
+                    tracks: vec![
+                        tracked(1, "Goalkeeper"),
+                        tracked(2, "Player"),
+                        tracked(3, "Referee"),
+                        tracked(4, "Player"),
+                    ],
+                },
+                FrameTracks {
+                    frame_index: 1,
+                    timestamp_secs: 0.04,
+                    tracks: vec![tracked(1, "Goalkeeper"), tracked(4, "Goalkeeper")],
+                },
+            ],
+            track_classes: HashMap::new(),
+            total_tracks: 4,
+        };
+        let mut teams = HashMap::from([(1, TeamId::TeamA), (2, TeamId::TeamB), (4, TeamId::TeamA)]);
+        let mut roles = HashMap::from([
+            (1, TrackRole::Team(TeamId::TeamA)),
+            (2, TrackRole::Team(TeamId::TeamB)),
+            (4, TrackRole::Team(TeamId::TeamA)),
+        ]);
+        apply_detector_roles(&tracking, &mut teams, &mut roles);
+
+        assert!(!teams.contains_key(&1));
+        assert_eq!(roles[&1], TrackRole::Goalkeeper);
+        assert_eq!(roles[&2], TrackRole::Team(TeamId::TeamB));
+        assert_eq!(teams[&2], TeamId::TeamB);
+        assert_eq!(roles[&3], TrackRole::Referee);
+        assert!(
+            !teams.contains_key(&4) && roles[&4] == TrackRole::Goalkeeper,
+            "a tie between Player and Goalkeeper keeps the detector keeper"
+        );
     }
 
     #[test]

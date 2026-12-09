@@ -69,7 +69,8 @@ pub fn compute_all_metrics(
     let coach_metrics =
         coach::compute_coach_metrics(tracking, mapper, frames, &player_positions, &dominant_areas);
     // Team roles have to exist first: possession and pressing both skip
-    // detector referees and colour-classified goalkeepers or referees.
+    // detector referees and goalkeepers, and colour-classified ones when the
+    // model has no such class.
     let ball_possessions =
         possession::compute_possession(tracking, mapper, &coach_metrics.track_roles);
     for event in &ball_possessions {

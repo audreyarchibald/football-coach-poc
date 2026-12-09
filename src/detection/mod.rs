@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod letterbox;
+pub mod sample_count;
 pub mod yolo;
 
 use serde::{Deserialize, Serialize};
@@ -74,17 +75,21 @@ pub struct FrameDetections {
 pub const COCO_PERSON: u32 = 0;
 pub const COCO_SPORTS_BALL: u32 = 32;
 
-/// Check if a detection is football-relevant (COCO person or ball).
+/// Check if a canonical class id is one the tracker and metrics keep.
 pub fn is_football_relevant(class_id: u32) -> bool {
-    matches!(class_id, COCO_PERSON | COCO_SPORTS_BALL)
+    matches!(
+        class_id,
+        COCO_PERSON | COCO_SPORTS_BALL | config::CLASS_REFEREE | config::CLASS_GOALKEEPER
+    )
 }
 
-/// Get display name for football-relevant classes
+/// Get display name for the canonical ids stored on a [`Detection`].
 pub fn football_class_name(class_id: u32) -> &'static str {
     match class_id {
         COCO_PERSON => "Player",
         COCO_SPORTS_BALL => "Ball",
         config::CLASS_REFEREE => "Referee",
+        config::CLASS_GOALKEEPER => "Goalkeeper",
         _ => "Unknown",
     }
 }

@@ -17,6 +17,8 @@ pub mod colors {
     pub const PLAYER_TEAM_A: Color32 = Color32::from_rgb(0, 100, 255);
     pub const PLAYER_TEAM_B: Color32 = Color32::from_rgb(255, 60, 60);
     pub const BALL_COLOR: Color32 = Color32::from_rgb(255, 215, 0);
+    pub const GOALKEEPER_COLOR: Color32 = Color32::from_rgb(180, 90, 255);
+    pub const REFEREE_COLOR: Color32 = Color32::from_rgb(255, 220, 60);
     pub const TRACK_TRAIL: Color32 = Color32::from_rgba_premultiplied(255, 255, 0, 100);
 
     pub const BG_DARK: Color32 = Color32::from_rgb(24, 26, 32);

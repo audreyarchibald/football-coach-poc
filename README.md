@@ -10,7 +10,7 @@ The app is a proof of concept. The description below matches what the app does n
 
 - **Video playback** — Load MP4, AVI, MKV, MOV, or WebM. Play, pause, and scrub. Mark a start and end frame for the range to analyse.
 - **YouTube and other URLs** — Paste a URL and download it with `yt-dlp`, then load the file. See [Load a URL](#load-a-url).
-- **Object detection** — YOLOv8-style ONNX model through ONNX Runtime. Keeps COCO person (shown as Player) and sports ball (shown as Ball).
+- **Object detection** — YOLOv8-style ONNX model through ONNX Runtime. The preferred file is a football model (ball, goalkeeper, player, referee). The bundled COCO model remains the fallback.
 - **Tracking** — ByteTrack-style tracker: greedy IoU matching and a constant-velocity model, with persistent IDs.
 - **Pitch mapping** — On load, several frames are checked for white pitch lines (touchlines, halfway line, penalty box). A confident fit becomes the homography. A weak fit keeps the grass outline. Clicked landmarks replace either result.
 - **Auto-trim** — Suggests play segments and, by default, drops frames that do not look like a tactical wide shot before detection.
@@ -26,7 +26,7 @@ The app is a proof of concept. The description below matches what the app does n
 
 ## Team colours
 
-Outfield players are grouped by torso colour, not by cutting the squad in half. Grass-green pixels are ignored and the remaining colour is averaged in a perceptual space (CIE Lab), then clustered. Each track keeps one label for the whole clip: a majority vote of its frames, so a few bad frames do not flip a player. The two teams do not have to be the same size. A shirt that matches neither kit stays out of both teams — a goalkeeper when that player spends the clip in a penalty area, otherwise a referee. Names and dot colours for the two teams still come from the jersey colour (Red, Blue, White, and so on).
+Outfield players are grouped by torso colour, not by cutting the squad in half. Grass-green pixels are ignored and the remaining colour is averaged in a perceptual space (CIE Lab), then clustered. Each track keeps one label for the whole clip: a majority vote of its frames, so a few bad frames do not flip a player. The two teams do not have to be the same size. A shirt that matches neither kit stays out of both teams — a goalkeeper when that player spends the clip in a penalty area, otherwise a referee. A football model that already labels goalkeepers and referees skips that guess for those tracks and leaves them out of possession and pressing directly. Names and dot colours for the two teams still come from the jersey colour (Red, Blue, White, and so on).
 
 ## Prerequisites
 
@@ -74,29 +74,50 @@ The first build may download an ONNX Runtime package during `cargo build`. Infer
 
 ### 4. YOLO ONNX Model
 
-`models/yolov8n.onnx` is included (about 12.8 MB). On startup the app looks for that file next to the executable (`models/yolov8n.onnx` or `yolov8n.onnx` beside the binary), then in this project folder. Use **Load ONNX Model** to point at a different file for this session.
+Two files are recognised on startup, next to the executable and then in this project folder:
 
-To swap in YOLOv11 or a football model without committing the weights, set `FOOTBALL_COACH_MODEL` to the `.onnx` file, or `FOOTBALL_COACH_CONFIG` to a JSON file. A relative `model_path` is resolved from the config file's directory:
+1. `models/football.onnx` or `football.onnx` — preferred. Ball, goalkeeper, player, referee.
+2. `models/yolov8n.onnx` or `yolov8n.onnx` — bundled COCO fallback (about 12.8 MB).
+
+`models/football.onnx` is not in git. Fetch it with:
+
+```bash
+python3 -m pip install ultralytics
+python3 scripts/fetch_football_model.py
+```
+
+The script downloads a public YOLOv8 fine-tune (classes `ball`, `goalkeeper`, `player`, `referee`, trained at 800) and exports ONNX. Those weights are AGPL-3.0. The dataset they were trained on is CC BY 4.0. Details, the `--imgsz 1280` option, and `--train` are in [docs/football-model.md](docs/football-model.md).
+
+Settings has a profile combo:
+
+- **Auto** uses the football file when it exists, otherwise COCO.
+- **Football** looks for the football file, then COCO if it is missing.
+- **COCO** uses only `yolov8n.onnx`.
+
+The same switch from the shell is `FOOTBALL_COACH_PROFILE=coco` (or `football`, or `auto`). `FOOTBALL_COACH_MODEL` still pins one file. **Load ONNX Model** picks a file for this session and reads its class names from ONNX metadata when the file has them.
+
+`FOOTBALL_COACH_CONFIG` points at a JSON file. A relative `model_path` is resolved from that file's directory. `models/football.example.json` is a template. Omit `classes` so metadata supplies the ids. Include `classes` only when you need to pin them:
 
 ```json
 {
-  "model_path": "models/football.onnx",
-  "conf_threshold": 0.35,
-  "ball_conf_threshold": 0.15,
-  "classes": { "player": [0], "goalkeeper": [1], "referee": [2], "ball": [3] }
+  "profile": "football",
+  "model_path": "football.onnx",
+  "input_size": 800,
+  "conf_threshold": 0.25,
+  "ball_conf_threshold": 0.10
 }
 ```
 
-Goalkeepers are tracked as players, so possession and pressing still include them. Referees are tracked on their own and left out of those stats. With no config, the loader keeps COCO class 0 (person, shown as Player) and class 32 (sports ball, shown as Ball).
+A detector goalkeeper is not an outfield player, so possession and pressing leave them out. A detector referee is left out too. The COCO model has neither class: person stays Player, sports ball stays Ball, and jersey colour still separates a keeper or a referee in a different shirt.
 
-The loader expects a YOLOv8-style output tensor shaped `[1, 4 + classes, N]` (box plus class scores, no separate objectness). Frames are letterboxed into the square input, so 16:9 footage is not stretched. A player at the confidence threshold (default 0.35) can start a track. The ball uses the lower threshold (default 0.15) and keeps the same id across a gap of a few frames. Export another nano or small model with the same layout if you want to swap it:
+The loader expects a YOLOv8-style output tensor shaped `[1, 4 + classes, N]` (box plus class scores, no separate objectness). A swapped `[1, N, 4 + classes]` tensor is accepted. Frames are letterboxed into the square input, so 16:9 footage is not stretched. A fixed graph runs at the size baked into the file (the COCO file is 640; the recommended football export is 800 unless you pass `--imgsz`). `input_size` is used when the export is dynamic. Football defaults are a player threshold of 0.25 and a ball threshold of 0.10. COCO stays at 0.35 and 0.15. The ball keeps the same id across a gap of a few frames.
 
 ```bash
 pip install ultralytics
 yolo export model=yolov8n.pt format=onnx imgsz=640
 ```
 
-See [Model license](#model-license) before you redistribute that file.
+See [Model license](#model-license) and [docs/football-model.md](docs/football-model.md) before you redistribute either file.
 
 ### 5. yt-dlp (only for URL import)
 
@@ -129,7 +150,7 @@ CI on GitHub Actions runs `cargo fmt --check`, `cargo check`, and `cargo test` o
 1. **Load a clip** — **Load Video** accepts mp4, avi, mkv, mov, and webm. Or paste a URL and click **Load URL** ([details](#load-a-url)). The bundled model is already selected when you built from this repo.
 2. **Check the pitch** — Loading a clip samples a few frames and fits a homography to white pitch lines when that fit is at least 60% confident. Below that, it keeps the rough grass outline and says so in Settings. Before analysis, Settings shows `Pitch awareness: auto-detected from the current clip` when a mapping exists, or `no automatic mapping yet, manual landmarks still available` when it does not. If the guess looks wrong, check **Edit pitch landmarks**, pick four visible landmarks, and click them on the video. The first click switches the mapping to manual. **Re-run auto calibration** restores the automatic fit. **Clear Calibration** drops the points. After a successful run, Settings shows `Pitch mapping: Automatic` or `Pitch mapping: Manual`. Analysis uses the calibration when all four points are set, and otherwise tries the selected range again.
 3. **Optional trim** — **Auto-trim non-play shots** is on by default. The bottom bar shows the suggested segments; drag the edges, or turn segments off. **Mark Start** / **Mark End** limit the range that is considered.
-4. **Run Analysis** — Bottom bar. The button stays disabled until a video and a model are loaded, a pitch calibration or a trim segment exists, and no other background job is running. The confidence slider in Settings defaults to 0.35.
+4. **Run Analysis** — Bottom bar. The button stays disabled until a video and a model are loaded, a pitch calibration or a trim segment exists, and no other background job is running. Settings has a player confidence slider and a lower ball slider. COCO defaults are 0.35 and 0.15. A football model defaults to 0.25 and 0.10.
 5. **Read the tabs** — Right-hand panel, left to right: **Match Plan** (default), **4-View**, **Coach**, **Insights**, **Tracking**, **Heatmaps**, **Pitch View**, **Report**. How to read the main numbers is in [Reading the outputs](#reading-the-outputs).
 6. **Library** — **Store Original** copies the source file into the local library. After analysis, **Save Trim To Library** renders the enabled segments to a trimmed `.mp4`. Loading a file also registers that path (it does not copy it). The library lives under the OS local data directory in `football-coach-poc/` (`library.json`, `originals/`, `trimmed/`). Recent items are listed under Settings, with a **Load** button.
 7. **Export JSON** — Shown after analysis completes. Default name `analysis_report.json`. It contains the video path, tracks, metrics, and insight sentences.
@@ -203,8 +224,13 @@ The same events are in the JSON export under `metrics.pressing_events` (`zone`, 
 football-coach-poc/
   build.rs                  # Linux link path for libstdc++
   Cargo.toml
+  scripts/
+    fetch_football_model.py # Download or train the football ONNX file
+  docs/
+    football-model.md       # Weights, input size, licences
   models/
     yolov8n.onnx            # Ultralytics YOLOv8n weights (AGPL-3.0)
+    football.example.json   # Template. football.onnx itself is not committed
   src/
     main.rs                 # Entry point
     video_processor/        # FFmpeg decode; frames kept in memory
@@ -212,9 +238,10 @@ football-coach-poc/
       decoder.rs
     detection/              # YOLOv8-style ONNX inference
       mod.rs
-      config.rs             # Model path, thresholds, class ids
+      config.rs             # Profile, thresholds, class-to-role mapping
       letterbox.rs          # Square input without stretching 16:9
       yolo.rs
+      sample_count.rs       # `cargo run -- --count` headless counts
     tracker/                # Multi-object tracking
       mod.rs
       bytetrack.rs
@@ -264,7 +291,7 @@ up to 3,000 RGB frames in memory       detection + tracker, no metrics
 sampled frames -> pitch lines, or the grass outline if that fit is weak -> homography
         |
         v
-auto-trim, then YOLOv8 ONNX (ort) -> boxes (player, ball)
+auto-trim, then YOLOv8 ONNX (ort) -> boxes (player, goalkeeper, referee, ball)
         |
         v
 ByteTrack -> track ids
@@ -288,13 +315,13 @@ Live Watch stops after tracking. It does not run pitch metrics.
 ## Known limitations
 
 - **Frame cap and memory.** Loading a video decodes at most 3,000 frames and keeps every one as a full RGB image in memory. At 30 fps that is about 100 seconds. A longer file is cut off; the video line in Settings can still show the file’s full duration and frame rate, because those come from the container probe. A 1280×720 frame is about 2.7 MB, so 3,000 of them are on the order of 8 GB before detection starts. Analysis then copies the selected range again.
-- **Teams from shirt colour.** Outfield players are clustered by torso colour in a perceptual space (CIE Lab) after grass-green pixels are dropped. Each track keeps one label for the clip, by a majority vote of its frames, so the two sides do not have to be the same size and a player far up the pitch is not flipped for position. A shirt that matches neither kit is a goalkeeper when that player stays in a penalty area, and a referee otherwise. The detector’s own Referee class is also left out of possession and pressing. A fully green shirt can be mistaken for the pitch. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
+- **Teams from shirt colour.** Outfield players are clustered by torso colour in a perceptual space (CIE Lab) after grass-green pixels are dropped. Each track keeps one label for the clip, by a majority vote of its frames, so the two sides do not have to be the same size and a player far up the pitch is not flipped for position. A shirt that matches neither kit is a goalkeeper when that player stays in a penalty area, and a referee otherwise. The detector’s own Goalkeeper and Referee classes are left out of possession and pressing, and they override the colour label. The COCO model has no goalkeeper class, so that case still uses shirt colour. A fully green shirt can be mistaken for the pitch. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
 - **One camera.** A single broadcast-style angle. Line calibration uses the visible white markings on that view. When those lines are not confident, the homography falls back to the visible grass.
 - **Calibration can be wrong.** A confident line fit uses known pitch marks (halfway line, penalty box, touchlines) and is the one to trust for metres. A low-confidence result is only the grass outline, so distances stay approximate. Tight shots and crowds can leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
 - **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
-- **Ball.** The nano model often misses the ball. A lower ball threshold and a straight-line fill cover a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box.
+- **Ball.** The COCO nano model often misses the ball. The football model is trained on broadcast players and the ball and uses a lower ball threshold, but a ball a few pixels wide is still missed, especially with blur or a tight crop. A straight-line fill covers a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box. A fixed football graph runs at its export size (800 for the script’s default, or whatever `--imgsz` you passed). 1280 sees smaller objects and is slower on CPU.
 - **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A ball above a nearby outfield player's hips is treated as airborne: the pitch view puts it at that player's feet, and that frame is not a ground touch. Referees and colour-classified goalkeepers are not carriers. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
-- **Passes and shots.** A pass is the next grounded control after an outfield player releases the ball. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth. The Events tab lists them. A detector referee, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
+- **Passes and shots.** A pass is the next grounded control after an outfield player releases the ball. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth. The Events tab lists them. A detector referee or goalkeeper, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.
 - **Live Watch is macOS-only** and does not produce the match metrics. Other platforms still build and run clip analysis.
 - **No audio.**
@@ -319,5 +346,7 @@ AGPL-3.0 is a copyleft license. It applies to that weights file. The MIT license
 - Using the model inside this desktop app on your own machine is the use this repository is set up for.
 - If you redistribute the model, or a modified model, you have to comply with AGPL-3.0 for that file: keep the license notice, and make the corresponding source available under AGPL-3.0. Shipping the `.onnx` under the app’s MIT license is not enough.
 - If you do not want AGPL terms on the model, use **Load ONNX Model** with a file you have rights to, and do not ship `models/yolov8n.onnx`.
+
+`models/football.onnx`, when you create it with `scripts/fetch_football_model.py`, is also outside the MIT licence. It is a fine-tune of Ultralytics YOLOv8 (AGPL-3.0). The Hugging Face checkpoint it exports does not grant a more permissive licence. The images that checkpoint was trained on are Roboflow’s football-players-detection dataset (CC BY 4.0). [docs/football-model.md](docs/football-model.md) records the exact source, the class map, and what AGPL requires if you redistribute the file.
 
 Ultralytics also publishes the terms at https://ultralytics.com/license. This note is not a legal opinion.
