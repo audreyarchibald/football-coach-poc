@@ -76,6 +76,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
                             x: rel_x as f64,
                             y: rel_y as f64,
                         });
+                    app.homography_calibration.begin_manual_correction();
                     app.selected_reference_point = (app.selected_reference_point + 1)
                         % app.homography_calibration.image_points.len();
                 }

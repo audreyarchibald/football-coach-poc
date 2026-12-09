@@ -3,7 +3,7 @@
 use super::colors;
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::coach::{team_display_rgb, CoachMetrics, TeamId};
-use crate::pitch_mapping::{PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch_mapping::{project_ball, PITCH_LENGTH, PITCH_WIDTH};
 use crate::tracker::FrameTracks;
 use eframe::egui;
 
@@ -43,16 +43,46 @@ pub fn draw_pitch_overlay(
 
     // Draw player positions
     if let (Some(ft), Some(mapper)) = (frame_tracks, mapper) {
+        let player_boxes: Vec<(f32, f32, f32, f32)> = ft
+            .tracks
+            .iter()
+            .filter(|track| track.class_id != COCO_SPORTS_BALL)
+            .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
+            .collect();
         for track in &ft.tracks {
-            let pitch_pos =
-                mapper.bbox_to_pitch(track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2);
+            let (pitch_pos, airborne) = if track.class_id == COCO_SPORTS_BALL {
+                let projection = project_ball(
+                    mapper,
+                    (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2),
+                    &player_boxes,
+                );
+                (projection.pitch, !projection.on_ground)
+            } else {
+                (
+                    mapper.bbox_to_pitch(
+                        track.bbox.x1,
+                        track.bbox.y1,
+                        track.bbox.x2,
+                        track.bbox.y2,
+                    ),
+                    false,
+                )
+            };
 
             // Map pitch coords to screen
             let sx = rect.left() + (pitch_pos.x as f32 / PITCH_LENGTH as f32) * width;
             let sy = rect.top() + (pitch_pos.y as f32 / PITCH_WIDTH as f32) * height;
 
             if track.class_id == COCO_SPORTS_BALL {
-                painter.circle_filled(egui::pos2(sx, sy), 4.0, colors::BALL_COLOR);
+                if airborne {
+                    painter.circle_stroke(
+                        egui::pos2(sx, sy),
+                        5.0,
+                        egui::Stroke::new(1.5_f32, colors::BALL_COLOR),
+                    );
+                } else {
+                    painter.circle_filled(egui::pos2(sx, sy), 4.0, colors::BALL_COLOR);
+                }
             } else {
                 let team = coach
                     .and_then(|c| c.team_assignments.get(&track.track_id))

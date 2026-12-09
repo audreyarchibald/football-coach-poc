@@ -9,7 +9,7 @@ A Rust-based desktop application for football (soccer) tactical analysis. Load a
 - **Video Playback** — Load MP4/AVI/MKV clips, play/pause, frame-by-frame scrubbing
 - **Object Detection** — YOLOv8/v11 via ONNX Runtime (players + ball)
 - **Multi-Object Tracking** — ByteTrack-style tracker with persistent IDs
-- **Pitch Homography** — Manual 4-corner calibration for 2D top-down mapping
+- **Pitch Homography** — Automatic white-line calibration when the fit is confident, with manual 4-landmark override
 - **Heatmaps** — Team and per-player occupancy on a pitch diagram
 - **Movement Metrics** — Distance covered, average/max speed per player
 - **Possession** — Nearest-carrier touch detection with continuous-control collapse
@@ -93,7 +93,7 @@ cargo run --release
 
 1. **Load Video** — Click "Load Video" in the top bar, select an MP4 clip (30-90s recommended)
 2. **Load Model** — Click "Load ONNX Model", select `models/yolov8n.onnx` (or your own .onnx file)
-3. **Calibrate Pitch** — In Settings, check "Edit pitch corners" and click the 4 pitch corners on the video (TL, TR, BR, BL)
+3. **Calibrate Pitch** — On load the app fits a homography to white pitch lines (touchlines, halfway line, penalty box) and shows a confidence score. If that score is low it keeps the rough grass outline. Check "Edit pitch landmarks" and click four visible landmarks to override either result. The first click switches the mapping to manual.
 4. **Run Analysis** — Click the "Run Analysis" button in the bottom bar
 5. **Review Results** — Use the tabs on the right: Insights, Tracking, Heatmaps, Pitch View, Report
 6. **Store Media** — Click "Store Original" to copy the source video into the app library, or "Save Trim To Library" after analysis to render the selected segments as a trimmed `.mp4`
@@ -169,7 +169,7 @@ Video File
 
 - **Heuristic team classification** — Jersey color clustering with position fallback; still not as reliable as roster-aware kit detection
 - **Single camera** — Assumes a single broadcast-angle camera
-- **Manual homography** — Pitch corners must be set manually
+- **Pitch scale** — Metres, speeds and distances are trustworthy when the line fit is confident or you set four landmarks. A low-confidence grass outline is only approximate. An airborne ball is placed at the nearest carrier's feet and is not counted as a ground touch.
 - **Simplified tracking** — Greedy matching, no Re-ID for occluded players
 - **No audio analysis** — Whistle/crowd analysis not implemented
 - **Live Watch is macOS-only** — Other platforms build and run, but screen capture is disabled and reports that it needs macOS
@@ -177,7 +177,7 @@ Video File
 
 ## Future Improvements
 
-- [ ] Automatic pitch line detection for homography
+- [x] Automatic pitch line detection for homography
 - [ ] Jersey color clustering for team assignment
 - [ ] Pass detection (direction + speed of ball between players)
 - [ ] Formation detection (convex hull / template matching)

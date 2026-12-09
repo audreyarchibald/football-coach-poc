@@ -1,7 +1,7 @@
 // metrics/possession.rs — Ball possession / touches (proximity-based)
 
 use crate::detection::COCO_SPORTS_BALL;
-use crate::pitch_mapping::{pitch_distance, PitchMapper};
+use crate::pitch_mapping::{pitch_distance, project_ball, PitchMapper};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +27,22 @@ pub fn compute_possession(tracking: &TrackingResult, mapper: &PitchMapper) -> Ve
         let Some(ball) = ft.tracks.iter().find(|t| t.class_id == COCO_SPORTS_BALL) else {
             continue;
         };
-        let ball_pitch =
-            mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let players: Vec<(f32, f32, f32, f32)> = ft
+            .tracks
+            .iter()
+            .filter(|track| track.class_name == "Player")
+            .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
+            .collect();
+        let ball_projection = project_ball(
+            mapper,
+            (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
+            &players,
+        );
+        // An airborne ball has no ground contact, so its box bottom is not a touch.
+        if !ball_projection.on_ground {
+            continue;
+        }
+        let ball_pitch = ball_projection.pitch;
         if !ball_pitch.x.is_finite() || !ball_pitch.y.is_finite() {
             continue;
         }
