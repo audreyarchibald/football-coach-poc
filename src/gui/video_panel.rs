@@ -131,6 +131,10 @@ fn draw_detections(app: &CoachApp, ui: &egui::Ui, rect: egui::Rect, tex_size: eg
             for track in &ft.tracks {
                 let color = if track.class_id == COCO_SPORTS_BALL {
                     colors::BALL_COLOR
+                } else if track.class_name == "Goalkeeper" {
+                    colors::GOALKEEPER_COLOR
+                } else if track.class_name == "Referee" {
+                    colors::REFEREE_COLOR
                 } else {
                     let team = coach
                         .and_then(|c| c.team_assignments.get(&track.track_id))
@@ -180,6 +184,10 @@ fn draw_detections(app: &CoachApp, ui: &egui::Ui, rect: egui::Rect, tex_size: eg
         for det in &fd.detections {
             let color = if det.class_id == COCO_SPORTS_BALL {
                 colors::BALL_COLOR
+            } else if det.class_name == "Goalkeeper" {
+                colors::GOALKEEPER_COLOR
+            } else if det.class_name == "Referee" {
+                colors::REFEREE_COLOR
             } else {
                 colors::PLAYER_TEAM_A
             };

@@ -7,6 +7,14 @@ target/
 *.mov
 *.webm
 
+# Football weights are downloaded by scripts/fetch_football_model.py.
+# They are AGPL-3.0, not MIT. See docs/football-model.md.
+models/football.onnx
+models/*.pt
+scripts/.cache/
+scripts/__pycache__/
+**/__pycache__/
+
 # OS/editor
 .DS_Store
 .idea/

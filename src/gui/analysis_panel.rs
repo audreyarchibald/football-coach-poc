@@ -44,6 +44,30 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new("None loaded").color(colors::TEXT_SECONDARY));
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Profile:");
+                let mut profile = app.profile();
+                let before = profile;
+                egui::ComboBox::from_id_salt("detector_profile")
+                    .selected_text(profile.label())
+                    .show_ui(ui, |ui| {
+                        for choice in [
+                            crate::detection::config::ProfilePreference::Auto,
+                            crate::detection::config::ProfilePreference::Football,
+                            crate::detection::config::ProfilePreference::Coco,
+                        ] {
+                            ui.selectable_value(&mut profile, choice, choice.label());
+                        }
+                    });
+                if profile != before {
+                    app.set_profile(profile);
+                }
+            });
+            ui.label(
+                egui::RichText::new(app.model_note())
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+            );
 
             // Video info
             if let Some(info) = &app.video_info {
@@ -300,9 +324,34 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
 
             ui.add_space(4.0);
 
-            // Detection threshold
-            ui.add(
-                egui::Slider::new(&mut app.conf_threshold, 0.1..=0.9).text("Confidence threshold"),
+            // Detection thresholds. The ball stays lower so a few-pixel ball is not dropped.
+            let player_slider = ui.add(
+                egui::Slider::new(&mut app.conf_threshold, 0.05..=0.9)
+                    .text("Player confidence"),
+            );
+            if player_slider.changed() {
+                app.mark_conf_edited();
+            }
+            let ball_slider = ui.add(
+                egui::Slider::new(&mut app.ball_conf_threshold, 0.02..=0.8).text("Ball confidence"),
+            );
+            if ball_slider.changed() {
+                app.mark_ball_conf_edited();
+            }
+            ui.horizontal(|ui| {
+                ui.label("Input size:");
+                let mut input_size = app.input_size();
+                let size_edit = ui.add(egui::DragValue::new(&mut input_size).range(320..=1920));
+                if size_edit.changed() {
+                    app.set_input_size(input_size);
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "A fixed ONNX graph uses its own size. 1280 applies when the export is dynamic.",
+                )
+                .color(colors::TEXT_SECONDARY)
+                .small(),
             );
 
             // Overlay toggles

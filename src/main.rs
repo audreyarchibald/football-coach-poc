@@ -23,6 +23,12 @@ fn main() -> Result<()> {
         .format_timestamp_millis()
         .init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--count") {
+        ffmpeg_next::init().expect("Failed to initialize ffmpeg");
+        return detection::sample_count::run(&args);
+    }
+
     info!("Starting Football Coach PoC v{}", env!("CARGO_PKG_VERSION"));
 
     // Initialize ffmpeg

@@ -1,0 +1,91 @@
+# Football detection model
+
+The app detects players and the ball with a YOLOv8-style ONNX file. The generic COCO file `models/yolov8n.onnx` only knows "person" and "sports ball", so on a wide broadcast shot it misses the ball and distant players, and it cannot tell a goalkeeper or a referee from an outfield player.
+
+The recommended file is `models/football.onnx`. It is not in git. Auto mode loads it when it is present and otherwise keeps the COCO file.
+
+## What the app does with the classes
+
+Football checkpoints trained on the Roboflow football-players-detection set use four labels: `ball`, `goalkeeper`, `player`, `referee`. The recommended checkpoint's order is:
+
+| id | label | stored as | counts for possession, pressing, passes |
+| --- | --- | --- | --- |
+| 0 | ball | Ball | the ball |
+| 1 | goalkeeper | Goalkeeper | no |
+| 2 | player | Player | yes, unless jersey colour later marks them as a keeper or referee |
+| 3 | referee | Referee | no |
+
+ONNX files exported by Ultralytics store those names in model metadata. The loader reads `names` and `imgsz`, and the fixed input height and width on the graph, and builds the mapping from that. The table above is only the fallback when a file named like a football model has no metadata.
+
+A COCO file still maps class 0 to Player and class 32 to Ball. With no goalkeeper label, a different shirt is still split out by jersey colour, the same way as before.
+
+Goalkeepers and referees stay on their own tracks. They are drawn (purple and yellow) and left out of team shape, possession, pressing, and passes. Outfield players are still grouped by jersey colour.
+
+## Thresholds and input size
+
+Players, goalkeepers, and referees use the player confidence (0.25 for a football file, 0.35 for COCO). The ball uses a lower score (0.10 football, 0.15 COCO) because it is only a few pixels in a wide shot. Settings has both sliders.
+
+A static ONNX graph runs at the size it was exported with. The loader reads that size and ignores a different number in config, and says so. `input_size` matters when the export used `dynamic=True`. 1280 is the size to ask for in that case, or when you export again:
+
+```bash
+python3 scripts/fetch_football_model.py --imgsz 1280 --force
+```
+
+The published checkpoint was trained at 800. Exporting it at 1280 does not retrain it. It only runs the same weights on a larger canvas, which can help the ball and costs more CPU time. `--train --imgsz 1280` is the path that actually learns at 1280.
+
+## Get the weights
+
+```bash
+python3 -m pip install ultralytics
+python3 scripts/fetch_football_model.py
+```
+
+That downloads `best.pt` from [uisikdag/yolo-v8-football-players-detection](https://huggingface.co/uisikdag/yolo-v8-football-players-detection) and writes `models/football.onnx`. Restart the app. The profile combo on Auto picks that file up. `FOOTBALL_COACH_PROFILE=coco` or the COCO entry in the combo switches back to `models/yolov8n.onnx` without deleting the football file.
+
+`FOOTBALL_COACH_MODEL` still points at one file for this session. `FOOTBALL_COACH_CONFIG` can point at a JSON file. `models/football.example.json` is a starting point. Copy it to `detector.json` beside the executable or the repo if you want those thresholds at launch. Leave `classes` out of the JSON unless you need to pin ids: when `classes` is present, metadata does not replace it.
+
+Count boxes on the first frames of a clip without opening the window:
+
+```bash
+cargo run --release -- --count --video clip.mp4 --frames 40 --profile football
+cargo run --release -- --count --video clip.mp4 --frames 40 --profile coco
+```
+
+## Train instead of downloading
+
+```bash
+export ROBOFLOW_API_KEY=...   # free Roboflow key, required by their download API
+python3 -m pip install ultralytics roboflow
+python3 scripts/fetch_football_model.py --train --epochs 30 --imgsz 1280
+```
+
+This downloads Roboflow workspace `roboflow-jvuqo`, project `football-players-detection-3zvbc`, version 1, in YOLOv8 layout, fine-tunes `yolov8n.pt`, and exports ONNX. Version 1 is the split the published checkpoint describes (about 612 train images). Pass `--dataset-version` to use another version of that project.
+
+## Licences
+
+The Rust code is MIT. Neither ONNX file is.
+
+`models/yolov8n.onnx` is an Ultralytics YOLOv8n model, AGPL-3.0. See the Model license section in the README.
+
+`models/football.onnx` produced by the script is a fine-tune of Ultralytics YOLOv8. Ultralytics weights are AGPL-3.0 ([ultralytics.com/license](https://ultralytics.com/license)). The Hugging Face card for the downloaded checkpoint does not add a more permissive grant, so the exported file stays AGPL-3.0. Using it inside this desktop app on your own machine is what this repo is set up for. If you redistribute the file, or a modified file, AGPL-3.0 applies to that file: keep the licence notice and offer the corresponding source under AGPL-3.0. Putting the `.onnx` next to MIT source does not relicense the weights.
+
+The images behind the checkpoint and behind `--train` are the Roboflow football-players-detection dataset, CC BY 4.0. Attribute Roboflow if you share the images: [football-players-detection](https://universe.roboflow.com/roboflow-jvuqo/football-players-detection-3zvbc).
+
+Ultralytics itself, used only by the script to export or train, is AGPL-3.0. The running app does not link it. It only loads the ONNX file through ONNX Runtime.
+
+This note is not a legal opinion.
+
+## A short sample
+
+On the first 40 frames (1.6 s) of a 1920×1080, 25 fps broadcast wide shot, the default profiles produced:
+
+| profile | input | player / ball threshold | ball boxes | player boxes | goalkeeper | referee | frames with a ball | frames with a player |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| COCO (`yolov8n.onnx`) | 640 | 0.35 / 0.15 | 2 | 11 | 0 | 0 | 2 of 40 | 11 of 40 |
+| Football (`football.onnx`) | 800 | 0.25 / 0.10 | 23 | 799 | 70 | 106 | 23 of 40 | 40 of 40 |
+
+That is the app's default for each profile, not a same-threshold ablation. The clip is the public file the [roboflow/sports](https://github.com/roboflow/sports) setup script downloads as `08fd33_0.mp4` (DFL Bundesliga Data Shootout). It is the same kind of broadcast the checkpoint was trained on, and some frames may already be in that set, so these counts show the detector working on this footage. They are not a held-out accuracy score. The video is not in this repo.
+
+## Limits
+
+The football model is still a single-camera detector. It misses some balls, especially motion blur and tight crops, and it sometimes calls a goalkeeper a player. Those players fall back to jersey colour. A lower ball threshold also lets in a few false balls; the tracker only keeps one ball id across a short gap. 1280 on CPU is much slower than the COCO nano model at 640. The output tensor has to be the raw YOLOv8 layout `[1, 4 + classes, N]` (or the swapped `[1, N, 4 + classes]`). Export with the default NMS left off.

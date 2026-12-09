@@ -1,6 +1,10 @@
 // gui/app.rs — Main application state and top-level UI
 
 use super::colors;
+use crate::detection::config::{
+    describe_detector, finalize_for_model, resolve_model_path, selection_warning, ModelSearch,
+    ProfilePreference,
+};
 use crate::detection::yolo::YoloDetector;
 use crate::detection::{FrameDetections, COCO_PERSON, COCO_SPORTS_BALL};
 use crate::library::{LibraryItem, MediaLibrary};
@@ -91,6 +95,12 @@ enum AnalysisMessage {
     MetricsDone(ClipMetrics),
     InsightsDone(Vec<TacticalInsight>),
     LiveFrame(LiveAnalysisSnapshot),
+    DetectorReady {
+        input_size: u32,
+        conf_threshold: f32,
+        ball_conf_threshold: f32,
+        summary: String,
+    },
     Error(String),
 }
 
@@ -150,6 +160,7 @@ pub struct CoachApp {
     // Model
     pub model_path: Option<PathBuf>,
     detector_config: crate::detection::config::DetectorConfig,
+    model_note: String,
 
     // Analysis state
     pub analysis_state: AnalysisState,
@@ -181,8 +192,10 @@ pub struct CoachApp {
     msg_tx: Sender<AnalysisMessage>,
     msg_rx: Receiver<AnalysisMessage>,
 
-    // Detection confidence threshold
+    // Detection confidence threshold for players, goalkeepers, and referees.
     pub conf_threshold: f32,
+    /// Ball boxes are kept down to this score. Lower than `conf_threshold`.
+    pub ball_conf_threshold: f32,
 
     // YouTube URL input
     pub url_input: String,
@@ -196,6 +209,20 @@ pub struct CoachApp {
     pub live_source_index: usize,
     live_history: VecDeque<LiveAnalysisSnapshot>,
     live_capture_running: Arc<AtomicBool>,
+}
+
+fn detector_ready(detector: &YoloDetector, model_path: &std::path::Path) -> AnalysisMessage {
+    let config = detector.config();
+    AnalysisMessage::DetectorReady {
+        input_size: config.input_size,
+        conf_threshold: config.conf_threshold,
+        ball_conf_threshold: config.ball_conf_threshold,
+        summary: format!(
+            "{} {}",
+            describe_detector(config, Some(model_path)),
+            detector.note()
+        ),
+    }
 }
 
 impl CoachApp {
@@ -528,7 +555,14 @@ impl CoachApp {
         let (detector_config, config_dir) = crate::detection::config::startup_detector_config();
         let model_path =
             crate::detection::config::startup_model_path(&detector_config, config_dir.as_deref());
+        let detector_config = finalize_for_model(detector_config, model_path.as_deref());
         let conf_threshold = detector_config.conf_threshold;
+        let ball_conf_threshold = detector_config.ball_conf_threshold;
+        let mut model_note = describe_detector(&detector_config, model_path.as_deref());
+        if let Some(warning) = selection_warning(detector_config.profile, model_path.as_deref()) {
+            model_note.push(' ');
+            model_note.push_str(warning);
+        }
 
         Self {
             video_path: None,
@@ -544,6 +578,7 @@ impl CoachApp {
 
             model_path,
             detector_config,
+            model_note,
 
             analysis_state: AnalysisState::Idle,
             detections: Vec::new(),
@@ -572,6 +607,7 @@ impl CoachApp {
             msg_rx: rx,
 
             conf_threshold,
+            ball_conf_threshold,
 
             url_input: String::new(),
             use_browser_cookies_for_url_loader: false,
@@ -589,6 +625,80 @@ impl CoachApp {
             live_history: VecDeque::with_capacity(LIVE_HISTORY_LIMIT),
             live_capture_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn model_note(&self) -> &str {
+        &self.model_note
+    }
+
+    pub fn profile(&self) -> ProfilePreference {
+        self.detector_config.profile
+    }
+
+    pub fn input_size(&self) -> u32 {
+        self.detector_config.input_size
+    }
+
+    pub fn set_profile(&mut self, profile: ProfilePreference) {
+        self.detector_config.profile = profile;
+        self.detector_config.model_path = None;
+        self.detector_config.input_from_graph = false;
+        let dirs = crate::detection::config::startup_search_dirs();
+        let path = resolve_model_path(&ModelSearch {
+            explicit: None,
+            explicit_base: None,
+            search_dirs: &dirs,
+            profile,
+        });
+        self.install_model(path);
+    }
+
+    pub fn load_model_file(&mut self, path: PathBuf) {
+        self.detector_config.classes_explicit = false;
+        self.detector_config.input_from_graph = false;
+        self.detector_config.profile = ProfilePreference::Auto;
+        self.install_model(Some(path));
+    }
+
+    pub fn set_input_size(&mut self, size: u32) {
+        if size == 0 {
+            return;
+        }
+        self.detector_config.input_size = size;
+        self.detector_config.input_size_explicit = true;
+        self.detector_config.input_from_graph = false;
+        self.model_note = describe_detector(&self.detector_config, self.model_path.as_deref());
+    }
+
+    pub fn mark_conf_edited(&mut self) {
+        self.detector_config.conf_threshold = self.conf_threshold;
+        self.detector_config.conf_explicit = true;
+    }
+
+    pub fn mark_ball_conf_edited(&mut self) {
+        self.detector_config.ball_conf_threshold = self.ball_conf_threshold;
+        self.detector_config.ball_conf_explicit = true;
+    }
+
+    fn install_model(&mut self, path: Option<PathBuf>) {
+        self.detector_config = finalize_for_model(self.detector_config.clone(), path.as_deref());
+        if self.detector_config.conf_explicit {
+            self.detector_config.conf_threshold = self.conf_threshold;
+        } else {
+            self.conf_threshold = self.detector_config.conf_threshold;
+        }
+        if self.detector_config.ball_conf_explicit {
+            self.detector_config.ball_conf_threshold = self.ball_conf_threshold;
+        } else {
+            self.ball_conf_threshold = self.detector_config.ball_conf_threshold;
+        }
+        self.model_path = path.clone();
+        let mut note = describe_detector(&self.detector_config, path.as_deref());
+        if let Some(warning) = selection_warning(self.detector_config.profile, path.as_deref()) {
+            note.push(' ');
+            note.push_str(warning);
+        }
+        self.model_note = note;
     }
 
     fn reset_live_view(&mut self) {
@@ -650,6 +760,7 @@ impl CoachApp {
         let tx = self.msg_tx.clone();
         let model_path = self.model_path.clone();
         let conf_threshold = self.conf_threshold;
+        let ball_conf_threshold = self.ball_conf_threshold;
         let detector_config = self.detector_config.clone();
         let target = self
             .live_mode
@@ -672,6 +783,7 @@ impl CoachApp {
             let mut capture = ScreenCapture::new(target, 1280);
             let mut detect_config = detector_config.clone();
             detect_config.conf_threshold = conf_threshold;
+            detect_config.ball_conf_threshold = ball_conf_threshold;
             let mut detector = match YoloDetector::new(&model_path, &detect_config) {
                 Ok(detector) => detector,
                 Err(err) => {
@@ -683,8 +795,12 @@ impl CoachApp {
                     return;
                 }
             };
+            tx.send(detector_ready(&detector, &model_path)).ok();
             let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(15, 1, 0.2);
-            tracker.set_score_thresholds(conf_threshold, detect_config.ball_conf_threshold);
+            tracker.set_score_thresholds(
+                detector.config().conf_threshold,
+                detector.config().ball_conf_threshold,
+            );
             let mut latest_detections: Option<FrameDetections> = None;
             let mut frame_counter = 0u64;
             let mut last_frame_at = std::time::Instant::now();
@@ -905,6 +1021,24 @@ impl CoachApp {
                         self.apply_live_snapshot(snapshot);
                     }
                 }
+                AnalysisMessage::DetectorReady {
+                    input_size,
+                    conf_threshold,
+                    ball_conf_threshold,
+                    summary,
+                } => {
+                    self.detector_config.input_size = input_size;
+                    self.detector_config.input_from_graph = true;
+                    if !self.detector_config.conf_explicit {
+                        self.detector_config.conf_threshold = conf_threshold;
+                        self.conf_threshold = conf_threshold;
+                    }
+                    if !self.detector_config.ball_conf_explicit {
+                        self.detector_config.ball_conf_threshold = ball_conf_threshold;
+                        self.ball_conf_threshold = ball_conf_threshold;
+                    }
+                    self.model_note = summary;
+                }
                 AnalysisMessage::Error(e) => {
                     self.live_capture_running.store(false, Ordering::Relaxed);
                     self.live_mode.enabled = false;
@@ -1115,6 +1249,7 @@ impl CoachApp {
         let model_path = self.model_path.clone();
         let calibration = self.homography_calibration.clone();
         let conf_threshold = self.conf_threshold;
+        let ball_conf_threshold = self.ball_conf_threshold;
         let detector_config = self.detector_config.clone();
         let fps = self.video_info.as_ref().map(|v| v.fps).unwrap_or(30.0);
         let use_trimmed_segments = self.use_trimmed_segments;
@@ -1141,6 +1276,7 @@ impl CoachApp {
 
                 let mut detect_config = detector_config.clone();
                 detect_config.conf_threshold = conf_threshold;
+                detect_config.ball_conf_threshold = ball_conf_threshold;
                 let mut detector = match YoloDetector::new(&model_path, &detect_config) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1149,6 +1285,7 @@ impl CoachApp {
                         return;
                     }
                 };
+                tx.send(detector_ready(&detector, &model_path)).ok();
 
                 let scene = infer_scene_awareness(&frames[0]);
                 let pretrim_frames = if use_trimmed_segments {
@@ -1274,7 +1411,10 @@ impl CoachApp {
                 tx.send(AnalysisMessage::StateUpdate(AnalysisState::RunningTracker))
                     .ok();
                 let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(18, 2, 0.25);
-                tracker.set_score_thresholds(conf_threshold, detect_config.ball_conf_threshold);
+                tracker.set_score_thresholds(
+                    detector.config().conf_threshold,
+                    detector.config().ball_conf_threshold,
+                );
                 let tracking_result = tracker.track_all(&detections);
                 tx.send(AnalysisMessage::TrackingDone(tracking_result.clone()))
                     .ok();
@@ -1450,7 +1590,7 @@ impl eframe::App for CoachApp {
                         .add_filter("ONNX Model", &["onnx"])
                         .pick_file()
                     {
-                        self.model_path = Some(path);
+                        self.load_model_file(path);
                     }
                 }
 

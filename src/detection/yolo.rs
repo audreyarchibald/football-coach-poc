@@ -1,6 +1,9 @@
 // detection/yolo.rs — YOLOv8/v11 ONNX inference via ort crate
 
-use super::config::{canonical_class, CanonicalClass, DetectorConfig, DEFAULT_INPUT_SIZE};
+use super::config::{
+    apply_model_facts, canonical_class, class_threshold, DetectorConfig, ModelFacts,
+    DEFAULT_INPUT_SIZE,
+};
 use super::letterbox::{letterbox_image, map_box_from_model, Letterbox};
 use super::{Detection, FrameDetections};
 use crate::video_processor::VideoFrame;
@@ -15,6 +18,7 @@ use std::path::Path;
 pub struct YoloDetector {
     session: Session,
     config: DetectorConfig,
+    note: String,
 }
 
 impl YoloDetector {
@@ -35,13 +39,27 @@ impl YoloDetector {
         if config.input_size == 0 {
             config.input_size = DEFAULT_INPUT_SIZE;
         }
+        let facts = facts_from_session(&session);
+        let note = apply_model_facts(&mut config, &facts);
 
         info!(
-            "YOLO model loaded successfully (input size: {}x{})",
+            "YOLO model loaded (input {}x{}). {note}",
             config.input_size, config.input_size
         );
 
-        Ok(Self { session, config })
+        Ok(Self {
+            session,
+            config,
+            note,
+        })
+    }
+
+    pub fn config(&self) -> &DetectorConfig {
+        &self.config
+    }
+
+    pub fn note(&self) -> &str {
+        &self.note
     }
 
     /// Letterbox an RGB image into the square YOLO input.
@@ -146,24 +164,29 @@ fn decode_predictions(
 ) -> Vec<Detection> {
     let mut raw_detections: Vec<Detection> = Vec::new();
 
-    // YOLOv8 output: [1, 4 + num_classes, N]
+    // Ultralytics export is [1, 4 + num_classes, N]. Some converters swap the last two axes.
     let shape = output.shape();
-    let (num_features, num_predictions) = if shape.len() == 3 {
-        (shape[1], shape[2])
-    } else {
+    let Some((features_first, num_features, num_predictions)) = prediction_layout(shape) else {
         return raw_detections;
+    };
+    let at = |feature: usize, prediction: usize| -> f32 {
+        if features_first {
+            output[[0, feature, prediction]]
+        } else {
+            output[[0, prediction, feature]]
+        }
     };
 
     for i in 0..num_predictions {
-        let cx = output[[0, 0, i]];
-        let cy = output[[0, 1, i]];
-        let w = output[[0, 2, i]];
-        let h = output[[0, 3, i]];
+        let cx = at(0, i);
+        let cy = at(1, i);
+        let w = at(2, i);
+        let h = at(3, i);
 
         let mut best_class = 0u32;
         let mut best_score = 0.0f32;
         for c in 4..num_features {
-            let score = output[[0, c, i]];
+            let score = at(c, i);
             if score > best_score {
                 best_score = score;
                 best_class = (c - 4) as u32;
@@ -173,10 +196,7 @@ fn decode_predictions(
         let Some(kind) = canonical_class(best_class, &config.classes) else {
             continue;
         };
-        let threshold = match kind {
-            CanonicalClass::Ball => config.ball_conf_threshold,
-            CanonicalClass::Player | CanonicalClass::Referee => config.conf_threshold,
-        };
+        let threshold = class_threshold(kind, config);
         if !best_score.is_finite() || best_score < threshold {
             continue;
         }
@@ -197,6 +217,47 @@ fn decode_predictions(
     nms(&mut raw_detections, config.iou_threshold);
     debug!("Post-NMS: {} detections", raw_detections.len());
     raw_detections
+}
+
+/// `(features_are_axis_1, num_features, num_predictions)`.
+///
+/// The feature axis is the small one (4 box values plus class scores). The test tensors are
+/// short, so a feature count under 5 is rejected and the other axis is used when it fits.
+fn prediction_layout(shape: &[usize]) -> Option<(bool, usize, usize)> {
+    if shape.len() != 3 || shape[0] != 1 {
+        return None;
+    }
+    let features_first = looks_like_feature_count(shape[1]);
+    let predictions_first = looks_like_feature_count(shape[2]);
+    match (features_first, predictions_first) {
+        (true, false) => Some((true, shape[1], shape[2])),
+        (false, true) => Some((false, shape[2], shape[1])),
+        (true, true) if shape[1] <= shape[2] => Some((true, shape[1], shape[2])),
+        (true, true) => Some((false, shape[2], shape[1])),
+        (false, false) => None,
+    }
+}
+
+fn looks_like_feature_count(size: usize) -> bool {
+    (5..=512).contains(&size)
+}
+
+fn facts_from_session(session: &Session) -> ModelFacts {
+    let mut facts = ModelFacts::default();
+    match session.metadata() {
+        Ok(metadata) => {
+            facts.names = metadata.custom("names");
+            facts.imgsz = metadata.custom("imgsz");
+            if let Some(license) = metadata.custom("license") {
+                info!("ONNX metadata license: {license}");
+            }
+        }
+        Err(err) => debug!("ONNX metadata unavailable: {err}"),
+    }
+    if let Some(input) = session.inputs().first() {
+        facts.input_dims = input.dtype().tensor_shape().map(|shape| shape.to_vec());
+    }
+    facts
 }
 
 /// Greedy Non-Maximum Suppression
@@ -280,6 +341,73 @@ mod tests {
         assert!(
             (cy - 20.0).abs() < 1e-3,
             "cy={cy} (padding removed; stretching would land near 169)"
+        );
+    }
+
+    #[test]
+    fn decode_keeps_each_football_role_and_accepts_a_transposed_tensor() {
+        use crate::detection::config::{football_class_spec, CLASS_GOALKEEPER, CLASS_REFEREE};
+        use crate::detection::COCO_PERSON;
+
+        let config = DetectorConfig {
+            classes: football_class_spec(),
+            conf_threshold: 0.25,
+            ball_conf_threshold: 0.10,
+            ..DetectorConfig::default()
+        };
+        let letterbox = letterbox_params(1280, 720, 640);
+        // [1, predictions, 4 + 4 classes] — the transposed export layout.
+        let mut output = Array3::<f32>::zeros((1, 4, 8));
+        let mut write = |prediction: usize, class_slot: usize, score: f32, cx: f32| {
+            output[[0, prediction, 0]] = cx;
+            output[[0, prediction, 1]] = 200.0;
+            output[[0, prediction, 2]] = 30.0;
+            output[[0, prediction, 3]] = 40.0;
+            output[[0, prediction, 4 + class_slot]] = score;
+        };
+        write(0, 0, 0.20, 100.0); // ball
+        write(1, 1, 0.40, 180.0); // goalkeeper
+        write(2, 2, 0.50, 260.0); // player
+        write(3, 3, 0.45, 340.0); // referee
+
+        let dets = decode_predictions(
+            &output.view().into_dyn(),
+            1280.0,
+            720.0,
+            &letterbox,
+            &config,
+        );
+        let mut names: Vec<_> = dets.iter().map(|det| det.class_name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Ball", "Goalkeeper", "Player", "Referee"]);
+        let keeper = dets
+            .iter()
+            .find(|det| det.class_name == "Goalkeeper")
+            .unwrap();
+        let player = dets.iter().find(|det| det.class_name == "Player").unwrap();
+        let referee = dets.iter().find(|det| det.class_name == "Referee").unwrap();
+        assert_eq!(keeper.class_id, CLASS_GOALKEEPER);
+        assert_eq!(player.class_id, COCO_PERSON);
+        assert_eq!(referee.class_id, CLASS_REFEREE);
+    }
+
+    #[test]
+    fn bundled_coco_onnx_publishes_person_and_ball() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models/yolov8n.onnx");
+        if !path.is_file() {
+            return;
+        }
+        let detector = YoloDetector::new(&path, &DetectorConfig::default())
+            .expect("bundled COCO onnx should load");
+        assert_eq!(detector.config().classes.player, vec![0]);
+        assert_eq!(detector.config().classes.ball, vec![32]);
+        assert!(detector.config().classes.goalkeeper.is_empty());
+        assert_eq!(detector.config().input_size, 640);
+        assert!(detector.config().input_from_graph);
+        assert!(
+            detector.note().contains("COCO labels from ONNX metadata"),
+            "note was: {}",
+            detector.note()
         );
     }
 }
