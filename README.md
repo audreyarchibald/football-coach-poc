@@ -13,6 +13,7 @@ A Rust-based desktop application for football (soccer) tactical analysis. Load a
 - **Heatmaps** — Team and per-player occupancy on a pitch diagram
 - **Movement Metrics** — Distance covered, average/max speed per player
 - **Possession** — Nearest-carrier touch detection with continuous-control collapse
+- **Events** — Passes (completed or intercepted) and shots, on a timeline you can click to jump the video
 - **Pressing Analysis** — Opponent pressure intensity by pitch zone
 - **Tactical Insights** — Rule-based text summaries for coaches
 - **Export** — JSON data export with full tracking + metrics
@@ -121,6 +122,7 @@ football-coach-poc/
       heatmap.rs
       movement.rs
       possession.rs
+      events.rs
       pressing.rs
     tactical_insights/      # Coach-friendly text generation
       mod.rs
@@ -179,7 +181,7 @@ Video File
 
 - [ ] Automatic pitch line detection for homography
 - [ ] Jersey color clustering for team assignment
-- [ ] Pass detection (direction + speed of ball between players)
+- [x] Pass and shot detection (next touch by a teammate or opponent, and fast strikes into the goal)
 - [ ] Formation detection (convex hull / template matching)
 - [ ] Local LLM integration (Ollama) for natural language tactical summaries
 - [ ] Multi-camera support

@@ -1,6 +1,7 @@
 // metrics/mod.rs — Compute football analytics from tracking data
 
 pub mod coach;
+pub mod events;
 pub mod heatmap;
 pub mod match_analysis;
 pub mod movement;
@@ -26,6 +27,8 @@ pub struct ClipMetrics {
     pub dominant_areas: HashMap<u32, PitchArea>,
     pub coach_metrics: coach::CoachMetrics,
     pub match_analysis: match_analysis::MatchAnalysis,
+    /// Passes, shots, and the per-player / per-team counts derived from them.
+    pub events: events::EventAnalysis,
     pub duration_secs: f64,
     pub total_frames: u64,
 }
@@ -79,6 +82,7 @@ pub fn compute_all_metrics(
         &player_metrics,
         &coach_metrics,
     );
+    let events = events::detect_events(tracking, mapper, &coach_metrics.team_assignments);
 
     let duration = tracking
         .frame_tracks
@@ -96,6 +100,7 @@ pub fn compute_all_metrics(
         dominant_areas,
         coach_metrics,
         match_analysis,
+        events,
         duration_secs: duration,
         total_frames,
     }

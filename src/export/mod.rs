@@ -373,7 +373,97 @@ pub fn generate_text_report(
         }
     }
 
+    append_event_report(&mut report, metrics);
+
     report.push_str("\nNotes: Automatic pitch awareness is used when the software can confidently see the field shape and lines.\n");
     report.push_str("\n═══════════════════════════════════════════════\n");
     report
+}
+
+fn append_event_report(report: &mut String, metrics: &ClipMetrics) {
+    report.push_str("\n── MATCH EVENTS: PASSES & SHOTS ──────────────\n\n");
+    let events = &metrics.events;
+    if events.passes.is_empty() && events.shots.is_empty() {
+        report.push_str("No passes or shots detected.\n");
+        report.push_str(
+            "A pass is the ball leaving one player and the next touch belonging to a teammate (completed) or an opponent (intercepted). A shot is a fast ball into the goal mouth.\n",
+        );
+        return;
+    }
+
+    for team_stats in &events.by_team {
+        report.push_str(&format!(
+            "- {} | {}/{} passes ({:.0}% complete, {} intercepted) | {} shots\n",
+            team_label(team_stats.team, &metrics.coach_metrics),
+            team_stats.passes.completed,
+            team_stats.passes.attempted,
+            team_stats.passes.completion_pct,
+            team_stats.passes.intercepted,
+            team_stats.shots
+        ));
+    }
+
+    if !events.by_player.is_empty() {
+        report.push('\n');
+        report.push_str("  ID   | Team       | Att | Comp | Int | Comp% | Shots\n");
+        report.push_str("  ─────|────────────|─────|──────|─────|───────|──────\n");
+        for player in &events.by_player {
+            let team = player
+                .team
+                .map(|team| team_label(team, &metrics.coach_metrics))
+                .unwrap_or_else(|| "—".to_string());
+            report.push_str(&format!(
+                "  #{:<4}| {:<10}| {:<3} | {:<4} | {:<3} | {:<5.0} | {}\n",
+                player.track_id,
+                team,
+                player.passes.attempted,
+                player.passes.completed,
+                player.passes.intercepted,
+                player.passes.completion_pct,
+                player.shots
+            ));
+        }
+    }
+
+    report.push_str("\nTimeline:\n");
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    for pass in &events.passes {
+        rows.push((
+            pass.start_secs,
+            format!(
+                "  {:>5.1}s | pass {:<12}| #{} → #{} | {:.1}m | ({:.1},{:.1}) → ({:.1},{:.1})\n",
+                pass.start_secs,
+                pass.outcome,
+                pass.passer_id,
+                pass.receiver_id,
+                pass.distance_m,
+                pass.start_pos.x,
+                pass.start_pos.y,
+                pass.end_pos.x,
+                pass.end_pos.y
+            ),
+        ));
+    }
+    for shot in &events.shots {
+        let shooter = shot
+            .shooter_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "unknown".to_string());
+        let goal = if shot.attacking_right {
+            "right goal"
+        } else {
+            "left goal"
+        };
+        rows.push((
+            shot.start_secs,
+            format!(
+                "  {:>5.1}s | shot          | {} | {:.1} m/s | {} | ended ({:.1},{:.1})\n",
+                shot.start_secs, shooter, shot.speed_mps, goal, shot.end_pos.x, shot.end_pos.y
+            ),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, line) in rows {
+        report.push_str(&line);
+    }
 }
