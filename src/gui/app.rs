@@ -185,7 +185,8 @@ pub struct CoachApp {
     pub use_browser_cookies_for_url_loader: bool,
     pub browser_cookie_source: BrowserCookieSource,
 
-    // Live capture state
+    // Live capture state. Screen capture itself is macOS-only.
+    pub live_watch_supported: bool,
     pub live_mode: LiveModeState,
     pub live_detection_stride: u32,
     pub live_source_index: usize,
@@ -482,13 +483,21 @@ impl CoachApp {
             log::error!("Failed to initialize media library: {}", e);
             MediaLibrary::load_or_create().expect("library fallback init")
         });
-        let live_sources = ScreenCapture::available_sources().unwrap_or_else(|err| {
-            log::warn!("Failed to enumerate live capture sources: {}", err);
-            vec![CaptureSource {
-                target: CaptureTarget::Display(1),
-                label: "Main Display".to_string(),
-            }]
-        });
+        let live_watch_supported = crate::live_capture::supported();
+        // On macOS, a failed window listing can still fall back to the main display.
+        // On other platforms there is no capture backend, so leave the source list empty
+        // and keep the Live Watch controls disabled.
+        let live_sources = if live_watch_supported {
+            ScreenCapture::available_sources().unwrap_or_else(|err| {
+                log::warn!("Failed to enumerate live capture sources: {}", err);
+                vec![CaptureSource {
+                    target: CaptureTarget::Display(1),
+                    label: "Main Display".to_string(),
+                }]
+            })
+        } else {
+            Vec::new()
+        };
 
         Self {
             video_path: None,
@@ -536,6 +545,7 @@ impl CoachApp {
             use_browser_cookies_for_url_loader: false,
             browser_cookie_source: BrowserCookieSource::Chrome,
 
+            live_watch_supported,
             live_mode: LiveModeState {
                 enabled: false,
                 requested: false,
@@ -575,6 +585,12 @@ impl CoachApp {
             self.live_mode.enabled = false;
             self.live_mode.requested = false;
             self.analysis_state = AnalysisState::Idle;
+            return;
+        }
+
+        if !self.live_watch_supported {
+            self.analysis_state =
+                AnalysisState::Error(crate::live_capture::UNSUPPORTED_MESSAGE.into());
             return;
         }
 
@@ -1397,12 +1413,14 @@ impl eframe::App for CoachApp {
                     }
                 }
 
+                let live_label = if self.live_mode.enabled {
+                    "Stop Live Watch"
+                } else {
+                    "Start Live Watch"
+                };
                 if ui
-                    .button(if self.live_mode.enabled {
-                        "Stop Live Watch"
-                    } else {
-                        "Start Live Watch"
-                    })
+                    .add_enabled(self.live_watch_supported, egui::Button::new(live_label))
+                    .on_disabled_hover_text(crate::live_capture::UNSUPPORTED_MESSAGE)
                     .clicked()
                 {
                     self.toggle_live_capture();
@@ -1658,7 +1676,7 @@ impl eframe::App for CoachApp {
                             painter.rect_stroke(
                                 seg_rect,
                                 3.0,
-                                egui::Stroke::new(1.0, fill),
+                                egui::Stroke::new(1.0_f32, fill),
                                 egui::StrokeKind::Outside,
                             );
 
@@ -1715,14 +1733,14 @@ impl eframe::App for CoachApp {
                                     egui::pos2(seg_rect.left(), seg_rect.top()),
                                     egui::pos2(seg_rect.left(), seg_rect.bottom()),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                             );
                             painter.line_segment(
                                 [
                                     egui::pos2(seg_rect.right(), seg_rect.top()),
                                     egui::pos2(seg_rect.right(), seg_rect.bottom()),
                                 ],
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                             );
                         }
 
@@ -1733,7 +1751,7 @@ impl eframe::App for CoachApp {
                                 egui::pos2(playhead_x, rect.top()),
                                 egui::pos2(playhead_x, rect.bottom()),
                             ],
-                            egui::Stroke::new(2.0, egui::Color32::YELLOW),
+                            egui::Stroke::new(2.0_f32, egui::Color32::YELLOW),
                         );
 
                         if let Some(segment_idx) = jump_to_segment {

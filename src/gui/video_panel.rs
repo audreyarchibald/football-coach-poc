@@ -215,7 +215,7 @@ fn draw_bbox(
     ui.painter().rect_stroke(
         egui::Rect::from_min_max(egui::pos2(sx1, sy1), egui::pos2(sx2, sy2)),
         0.0,
-        egui::Stroke::new(2.0, color),
+        egui::Stroke::new(2.0_f32, color),
         egui::StrokeKind::Outside,
     );
 }
@@ -259,7 +259,7 @@ fn draw_trail(
         let color = egui::Color32::from_rgba_premultiplied(255, 255, 0, alpha);
         ui.painter().line_segment(
             [positions[i - 1], positions[i]],
-            egui::Stroke::new(1.5, color),
+            egui::Stroke::new(1.5_f32, color),
         );
     }
 }
@@ -307,7 +307,7 @@ fn draw_corners(app: &CoachApp, ui: &egui::Ui, rect: egui::Rect, tex_size: egui:
         ui.painter().line_segment(
             [points[i - 1], points[i]],
             egui::Stroke::new(
-                1.5,
+                1.5_f32,
                 egui::Color32::from_rgba_premultiplied(255, 255, 0, 128),
             ),
         );
