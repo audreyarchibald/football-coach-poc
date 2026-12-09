@@ -49,7 +49,18 @@ jobs:
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install ffmpeg pkg-config
+        run: |
+          # Homebrew's default `ffmpeg` formula is FFmpeg 9. ffmpeg-next 8.1
+          # does not compile against those headers (removed codec ids and
+          # AVCodec fields). ffmpeg@8 is 8.1.x and is keg-only, so point the
+          # build at that prefix explicitly.
+          brew install ffmpeg@8 pkg-config
+          prefix="$(brew --prefix ffmpeg@8)"
+          echo "FFMPEG_DIR=$prefix" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          pkg-config --modversion libavcodec libavformat libavutil libswscale
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

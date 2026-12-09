@@ -28,13 +28,18 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### 2. FFmpeg Development Libraries
 
-The video decoder links against the FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libavdevice`, `libswscale`, and `libswresample`) through `pkg-config`. The Rust bindings are generated from the headers you install, so the packages below are enough. Ubuntu 24.04 ships FFmpeg 6.1 under these names; a newer 7.x install uses the same package names. You also need `g++` and `libclang` so those bindings can be generated and the ONNX runtime (a C++ library) can be linked, plus OpenSSL headers used while downloading that runtime, and the usual Linux GUI libraries.
+The video decoder links against the FFmpeg shared libraries (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libavdevice`, `libswscale`, and `libswresample`). The Rust bindings are generated from the headers you install. FFmpeg 6.1, 7.1, and 8.1 work. FFmpeg 9 does not: it removed codec ids and fields that these bindings still use, and the build stops inside the video crate.
+
+You also need `g++` and `libclang` so those bindings can be generated and the ONNX runtime (a C++ library) can be linked, plus OpenSSL headers used while downloading that runtime, and the usual Linux GUI libraries.
 
 **macOS:**
 ```bash
-brew install ffmpeg pkg-config
+brew install ffmpeg@8 pkg-config
+export FFMPEG_DIR="$(brew --prefix ffmpeg@8)"
+export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PATH="$FFMPEG_DIR/bin:$PATH"
 ```
-Xcode Command Line Tools supply `clang`. Live Watch uses this machine's screen-capture APIs and is available here.
+Do not install the plain `ffmpeg` formula. Homebrew currently ships that as FFmpeg 9, and `ffmpeg@8` is not linked into the default search path. Xcode Command Line Tools supply `clang`. Live Watch uses this machine's screen-capture APIs and is available here.
 
 **Ubuntu/Debian:**
 ```bash
@@ -45,10 +50,10 @@ sudo apt install -y \
   libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev \
   libavutil-dev libswresample-dev libswscale-dev
 ```
-Live Watch is not available on Linux. Loading a clip, detection, tracking, and the coach views are unchanged.
+Live Watch is not available on Linux. Loading a clip, detection, tracking, and the coach views are unchanged. Ubuntu 24.04's FFmpeg 6.1 packages are a known-good match for these bindings.
 
 **Windows:**
-Download FFmpeg shared libraries from https://github.com/BtbN/FFmpeg-Builds/releases
+Download FFmpeg 7.1 or 8.1 shared libraries (not FFmpeg 9) from https://github.com/BtbN/FFmpeg-Builds/releases
 and set `FFMPEG_DIR` environment variable to the extracted path.
 Live Watch is not available on Windows.
 
