@@ -9,8 +9,10 @@
 // and do not drop a pass or shot that is still in flight.
 
 use crate::detection::COCO_SPORTS_BALL;
-use crate::metrics::coach::TeamId;
-use crate::pitch_mapping::{pitch_distance, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH};
+use crate::metrics::coach::{eligible_outfield_player, TeamId, TrackRole};
+use crate::pitch_mapping::{
+    pitch_distance, project_ball, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
+};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -215,15 +217,22 @@ struct ControlSpell {
 }
 
 /// Detect passes and shots from tracked pitch positions.
+///
+/// `team_assignments` is the jersey-colour clustering result: only outfield
+/// players who were given a team. `track_roles` is the same classification,
+/// including goalkeepers and referees. Carriers must pass
+/// [`eligible_outfield_player`], the same check possession and pressing use.
 pub fn detect_events(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
     team_assignments: &HashMap<u32, TeamId>,
+    track_roles: &HashMap<u32, TrackRole>,
 ) -> EventAnalysis {
     detect_events_with_thresholds(
         tracking,
         mapper,
         team_assignments,
+        track_roles,
         EventThresholds::default(),
     )
 }
@@ -232,9 +241,10 @@ pub fn detect_events_with_thresholds(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
     team_assignments: &HashMap<u32, TeamId>,
+    track_roles: &HashMap<u32, TrackRole>,
     thresholds: EventThresholds,
 ) -> EventAnalysis {
-    let samples = collect_ball_samples(tracking, mapper, &thresholds);
+    let samples = collect_ball_samples(tracking, mapper, track_roles, &thresholds);
     let spells = control_spells(&samples, team_assignments, &thresholds);
 
     let mut passes = Vec::new();
@@ -291,6 +301,7 @@ pub fn detect_events_with_thresholds(
 fn collect_ball_samples(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
+    track_roles: &HashMap<u32, TrackRole>,
     thresholds: &EventThresholds,
 ) -> Vec<BallSample> {
     let mut samples = Vec::new();
@@ -302,15 +313,37 @@ fn collect_ball_samples(
         else {
             continue;
         };
-        let pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let outfield: Vec<_> = frame
+            .tracks
+            .iter()
+            .filter(|track| {
+                eligible_outfield_player(
+                    &track.class_name,
+                    track_roles.get(&track.track_id).copied(),
+                )
+            })
+            .collect();
+        let projection = project_ball(
+            mapper,
+            (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
+            &outfield
+                .iter()
+                .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
+                .collect::<Vec<_>>(),
+        );
+        // A ball above a nearby outfield player's hips is drawn at their feet
+        // and is not a ground touch. Do not treat that frame as control, and
+        // do not use the snapped feet point as the ball's pitch position.
+        if !projection.on_ground {
+            continue;
+        }
+        let pos = projection.pitch;
         if !pos.x.is_finite() || !pos.y.is_finite() {
             continue;
         }
 
-        let nearest = frame
-            .tracks
+        let nearest = outfield
             .iter()
-            .filter(|track| track.class_name == "Player")
             .filter_map(|player| {
                 let player_pos = mapper.bbox_to_pitch(
                     player.bbox.x1,
@@ -592,6 +625,7 @@ fn team_stats(passes: &[PassEvent], shots: &[ShotEvent]) -> Vec<TeamEventStats> 
 mod tests {
     use super::*;
     use crate::detection::{BBox, COCO_SPORTS_BALL};
+    use crate::metrics::coach::TrackRole;
     use crate::pitch_mapping::{HomographyCalibration, PitchMapper, Point2D};
     use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
     use std::collections::HashMap;
@@ -740,7 +774,7 @@ mod tests {
             ),
         ]);
 
-        let events = detect_events(&result, &mapper, &assignments);
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
 
         assert_eq!(events.passes.len(), 1, "expected one completed pass");
         assert!(events.shots.is_empty(), "a midfield pass is not a shot");
@@ -836,7 +870,7 @@ mod tests {
             ),
         ]);
 
-        let events = detect_events(&result, &mapper, &assignments);
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
 
         assert_eq!(events.passes.len(), 1);
         assert!(events.shots.is_empty());
@@ -921,7 +955,7 @@ mod tests {
             ),
         ]);
 
-        let events = detect_events(&result, &mapper, &assignments);
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
 
         assert!(events.passes.is_empty(), "a shot on goal is not a pass");
         assert_eq!(events.shots.len(), 1);
@@ -946,5 +980,145 @@ mod tests {
         let shooter = events.by_player.iter().find(|p| p.track_id == 1).unwrap();
         assert_eq!(shooter.shots, 1);
         assert_eq!(shooter.passes.attempted, 0);
+    }
+
+    /// A detector referee and a colour-classified goalkeeper stand on the ball.
+    /// The pass is credited to the outfield teammate, who is slightly farther.
+    #[test]
+    fn referees_and_colour_goalkeepers_are_not_passers_or_receivers() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA), (2, TeamId::TeamA)]);
+        let mut roles = HashMap::new();
+        roles.insert(9, TrackRole::Goalkeeper);
+        let result = tracking(vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    tracked(8, 100, "Referee", 20.3, 34.0),
+                    player(2, 56.5, 40.0),
+                    player(9, 54.9, 40.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            frame(
+                1,
+                0.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    tracked(8, 100, "Referee", 20.3, 34.0),
+                    player(2, 56.5, 40.0),
+                    player(9, 54.9, 40.0),
+                    ball(20.5, 34.0),
+                ],
+            ),
+            frame(
+                2,
+                0.6,
+                vec![
+                    player(1, 20.0, 34.0),
+                    tracked(8, 100, "Referee", 40.0, 36.0),
+                    player(2, 56.5, 40.0),
+                    player(9, 54.9, 40.0),
+                    ball(40.0, 36.0),
+                ],
+            ),
+            frame(
+                3,
+                1.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    tracked(8, 100, "Referee", 54.6, 40.0),
+                    player(2, 56.5, 40.0),
+                    player(9, 54.9, 40.0),
+                    ball(54.8, 40.0),
+                ],
+            ),
+            frame(
+                4,
+                1.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    tracked(8, 100, "Referee", 54.6, 40.0),
+                    player(2, 56.5, 40.0),
+                    player(9, 54.9, 40.0),
+                    ball(54.9, 40.0),
+                ],
+            ),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &roles);
+
+        assert_eq!(events.passes.len(), 1);
+        assert_eq!(events.passes[0].outcome, PassOutcome::Completed);
+        assert_eq!(events.passes[0].passer_id, 1);
+        assert_eq!(events.passes[0].receiver_id, 2);
+        assert!(events.by_player.iter().all(|player| player.track_id != 8));
+        assert!(events.by_player.iter().all(|player| player.track_id != 9));
+    }
+
+    /// The ball is above player 2's hips, so that player does not gain control.
+    #[test]
+    fn airborne_ball_near_a_player_is_not_control() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA), (2, TeamId::TeamA)]);
+        let result = tracking(vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            frame(
+                1,
+                0.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.5, 34.0),
+                ],
+            ),
+            // Ball bottom is above player 2's hips and horizontally on top of them.
+            frame(
+                2,
+                0.5,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(55.0, 32.0),
+                ],
+            ),
+            frame(
+                3,
+                0.8,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(55.0, 32.0),
+                ],
+            ),
+            frame(
+                4,
+                1.1,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(55.0, 32.0),
+                ],
+            ),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
+
+        assert!(
+            events.passes.is_empty(),
+            "an airborne ball is not player 2 receiving a pass"
+        );
+        assert!(events.shots.is_empty());
+        assert!(events.by_player.iter().all(|player| player.track_id != 2));
     }
 }

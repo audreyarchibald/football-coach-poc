@@ -173,6 +173,11 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                     .small(),
                 );
             }
+            ui.label(
+                egui::RichText::new(app.homography_calibration.summary())
+                    .color(colors::TEXT_SECONDARY)
+                    .small(),
+            );
 
             if app.trim_suggestion.is_some() {
                 ui.add_space(4.0);
@@ -327,7 +332,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
             if app.editing_corners {
                 ui.label(
                     egui::RichText::new(
-                        "Pick any 4 landmarks visible in the clip if the auto pitch awareness is not good enough.",
+                        "Click the video to move the selected landmark. The first click switches to manual and overrides the automatic fit.",
                     )
                     .color(colors::TEXT_SECONDARY)
                     .small(),
@@ -338,6 +343,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         ui.label(format!("Point {}", i + 1));
 
+                        let before = app.homography_calibration.reference_points[i];
                         egui::ComboBox::from_id_salt(("pitch_reference", i))
                             .selected_text(app.homography_calibration.reference_points[i].label())
                             .show_ui(ui, |ui| {
@@ -349,6 +355,10 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                                     );
                                 }
                             });
+                        if app.homography_calibration.reference_points[i] != before {
+                            app.homography_calibration.explicit_pitch_points = None;
+                            app.homography_calibration.begin_manual_correction();
+                        }
 
                         if ui
                             .selectable_label(app.selected_reference_point == i, "Select")
@@ -372,7 +382,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                             }
                         }
 
-                        let pitch_pt = app.homography_calibration.reference_points[i].pitch_point();
+                        let pitch_pt = app.homography_calibration.pitch_point_for_slot(i);
                         ui.label(
                             egui::RichText::new(format!(
                                 "pitch: ({:.1}m, {:.1}m)",
@@ -394,12 +404,24 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
                     .small(),
                 );
 
-                if ui.button("Clear Calibration").clicked() {
-                    app.homography_calibration.image_points = [None; 4];
-                    app.homography_calibration.explicit_pitch_points = None;
-                    app.homography_calibration.mode = crate::pitch_mapping::CalibrationMode::Manual;
-                    app.selected_reference_point = 0;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Clear Calibration").clicked() {
+                        app.homography_calibration.image_points = [None; 4];
+                        app.homography_calibration.explicit_pitch_points = None;
+                        app.homography_calibration.begin_manual_correction();
+                        app.selected_reference_point = 0;
+                    }
+                    if ui.button("Re-run auto calibration").clicked() {
+                        if let Some(auto) =
+                            crate::pitch_awareness::auto_calibrate_frames(&app.frames)
+                        {
+                            app.scene_awareness = auto.scene.or(app.scene_awareness.take());
+                            app.homography_calibration = auto.calibration;
+                            app.auto_pitch_ready = app.homography_calibration.is_ready();
+                            app.selected_reference_point = 0;
+                        }
+                    }
+                });
             }
         });
 
