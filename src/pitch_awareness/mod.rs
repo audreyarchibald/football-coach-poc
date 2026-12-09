@@ -1,6 +1,10 @@
 // pitch_awareness/mod.rs — Automatic pitch and field-area inference
 
-use crate::pitch_mapping::{HomographyCalibration, Point2D, PITCH_LENGTH, PITCH_WIDTH};
+mod lines;
+
+use crate::pitch_mapping::{
+    CalibrationBasis, CalibrationMode, HomographyCalibration, Point2D, PITCH_LENGTH, PITCH_WIDTH,
+};
 use crate::video_processor::VideoFrame;
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
@@ -633,14 +637,14 @@ fn closeup_penalty(player_boxes: &[&crate::detection::Detection], width: u32, he
     penalty
 }
 
-fn is_pitch_green(pixel: [u8; 3]) -> bool {
+pub(crate) fn is_pitch_green(pixel: [u8; 3]) -> bool {
     let r = pixel[0] as i32;
     let g = pixel[1] as i32;
     let b = pixel[2] as i32;
     g > 60 && g > r + 12 && g > b + 8
 }
 
-fn is_pitch_line(pixel: [u8; 3]) -> bool {
+pub(crate) fn is_pitch_line(pixel: [u8; 3]) -> bool {
     let r = pixel[0] as i32;
     let g = pixel[1] as i32;
     let b = pixel[2] as i32;
@@ -655,6 +659,165 @@ fn average(values: &[f32]) -> f32 {
     }
 }
 
+/// Minimum line-fit confidence before metres from white lines are trusted.
+pub const MIN_RELIABLE_LINE_CONFIDENCE: f32 = 0.60;
+
+/// Result of trying to calibrate one frame.
+#[derive(Debug, Clone)]
+pub struct AutoPitchCalibration {
+    pub calibration: HomographyCalibration,
+    pub scene: Option<SceneAwareness>,
+    pub used_pitch_lines: bool,
+    pub confidence: f32,
+    pub mean_error_m: f64,
+}
+
+/// Calibrate one decoded frame. Line fits below [`MIN_RELIABLE_LINE_CONFIDENCE`]
+/// fall back to the grass outline from [`auto_calibration_from_scene`].
+pub fn calibrate_frame(frame: &VideoFrame) -> Option<AutoPitchCalibration> {
+    let scene = infer_scene_awareness(frame);
+    let attempt = lines::detect_line_fit(&frame.image);
+    resolve_line_or_grass(attempt, scene)
+}
+
+/// Calibrate a still image. Used by tests and by [`auto_calibrate_frames`].
+pub fn calibrate_image(image: &RgbImage) -> Option<AutoPitchCalibration> {
+    calibrate_frame(&VideoFrame {
+        index: 0,
+        timestamp_secs: 0.0,
+        image: image.clone(),
+    })
+}
+
+/// Sample a clip and keep the strongest trustworthy line fit.
+///
+/// When no frame clears the confidence bar, the result is the grass-edge
+/// fallback so distances stay available and the coach can correct them.
+pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibration> {
+    if frames.is_empty() {
+        return None;
+    }
+
+    let mut best_lines: Option<AutoPitchCalibration> = None;
+    let mut best_grass: Option<AutoPitchCalibration> = None;
+    for index in sample_calibration_frames(frames.len()) {
+        let Some(auto) = calibrate_frame(&frames[index]) else {
+            continue;
+        };
+        if auto.used_pitch_lines {
+            let replace = best_lines
+                .as_ref()
+                .map(|current| auto.confidence > current.confidence)
+                .unwrap_or(true);
+            if replace {
+                best_lines = Some(auto);
+            }
+        } else {
+            let replace = best_grass
+                .as_ref()
+                .map(|current| grass_rank(&auto) > grass_rank(current))
+                .unwrap_or(true);
+            if replace {
+                best_grass = Some(auto);
+            }
+        }
+    }
+
+    if let Some(lines) = best_lines {
+        if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE {
+            log::info!(
+                "Pitch calibration: white lines {:.0}% confidence, mean error {:.2} m",
+                lines.confidence * 100.0,
+                lines.mean_error_m
+            );
+            return Some(lines);
+        }
+    }
+    if let Some(grass) = &best_grass {
+        log::info!(
+            "Pitch calibration: line fit {:.0}% is below {:.0}%, using the grass outline",
+            grass.confidence * 100.0,
+            MIN_RELIABLE_LINE_CONFIDENCE * 100.0
+        );
+    }
+    best_grass
+}
+
+/// A finished manual 4-landmark setup wins over any automatic fit.
+pub fn prefer_manual_calibration(
+    manual: &HomographyCalibration,
+    automatic: HomographyCalibration,
+) -> HomographyCalibration {
+    if manual.mode == CalibrationMode::Manual && manual.is_ready() {
+        manual.clone()
+    } else {
+        automatic
+    }
+}
+
+fn grass_rank(auto: &AutoPitchCalibration) -> f32 {
+    auto.scene
+        .as_ref()
+        .map(tactical_view_score)
+        .unwrap_or(auto.confidence)
+}
+
+fn sample_calibration_frames(len: usize) -> Vec<usize> {
+    if len <= 4 {
+        return (0..len).collect();
+    }
+    [0.2, 0.45, 0.7, 0.9]
+        .into_iter()
+        .map(|fraction| ((len - 1) as f64 * fraction).round() as usize)
+        .fold(Vec::new(), |mut indices, index| {
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+            indices
+        })
+}
+
+fn resolve_line_or_grass(
+    attempt: lines::LineFitAttempt,
+    scene: Option<SceneAwareness>,
+) -> Option<AutoPitchCalibration> {
+    if attempt.confidence >= MIN_RELIABLE_LINE_CONFIDENCE && attempt.correspondences.len() >= 4 {
+        let (image_points, reference_points, explicit_pitch_points) =
+            lines::display_slots(&attempt.correspondences);
+        let ready = image_points.iter().filter(|point| point.is_some()).count() == 4;
+        if ready {
+            let calibration = HomographyCalibration {
+                image_points,
+                reference_points,
+                explicit_pitch_points,
+                mode: CalibrationMode::Automatic,
+                line_correspondences: attempt.correspondences,
+                confidence: Some(attempt.confidence),
+                basis: CalibrationBasis::PitchLines,
+            };
+            return Some(AutoPitchCalibration {
+                calibration,
+                scene,
+                used_pitch_lines: true,
+                confidence: attempt.confidence,
+                mean_error_m: attempt.rmse_m,
+            });
+        }
+    }
+
+    let scene = scene?;
+    let mut calibration = auto_calibration_from_scene(&scene);
+    calibration.confidence = Some(attempt.confidence);
+    calibration.basis = CalibrationBasis::GrassEdges;
+    Some(AutoPitchCalibration {
+        calibration,
+        scene: Some(scene),
+        used_pitch_lines: false,
+        confidence: attempt.confidence,
+        mean_error_m: attempt.rmse_m,
+    })
+}
+
 fn infer_goal_side(left_x: f32, right_x: f32, field_width: f32, frame_width: f32) -> GoalSideHint {
     let left_margin = left_x.max(0.0);
     let right_margin = (frame_width - right_x).max(0.0);
@@ -666,5 +829,215 @@ fn infer_goal_side(left_x: f32, right_x: f32, field_width: f32, frame_width: f32
         GoalSideHint::Right
     } else {
         GoalSideHint::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pitch_mapping::{
+        CalibrationBasis, CalibrationMode, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
+    };
+    use image::{Rgb, RgbImage};
+
+    fn paint_disk(image: &mut RgbImage, u: f64, v: f64, radius: f64, color: [u8; 3]) {
+        let r = radius.ceil() as i32;
+        let cx = u.round() as i32;
+        let cy = v.round() as i32;
+        for y in (cy - r)..=(cy + r) {
+            for x in (cx - r)..=(cx + r) {
+                if x < 0 || y < 0 || x >= image.width() as i32 || y >= image.height() as i32 {
+                    continue;
+                }
+                let dx = x as f64 - u;
+                let dy = y as f64 - v;
+                if dx * dx + dy * dy <= radius * radius {
+                    image.put_pixel(x as u32, y as u32, Rgb(color));
+                }
+            }
+        }
+    }
+
+    /// Broadcast-like view with both goal lines outside the frame.
+    fn project_cropped_pitch(x: f64, y: f64) -> (f64, f64) {
+        let h = [
+            [
+                5.6597165949119654,
+                -0.13092159501679737,
+                -38.600681082210215,
+            ],
+            [0.069910480874705694, 2.9048840418798201, 27.295427206442692],
+            [-0.000019528517169802158, -0.0013297510919362276, 1.0],
+        ];
+        let u = h[0][0] * x + h[0][1] * y + h[0][2];
+        let v = h[1][0] * x + h[1][1] * y + h[1][2];
+        let w = h[2][0] * x + h[2][1] * y + h[2][2];
+        (u / w, v / w)
+    }
+
+    fn draw_pitch_segment(image: &mut RgbImage, start: (f64, f64), end: (f64, f64)) {
+        let steps = ((end.0 - start.0).hypot(end.1 - start.1) / 0.12)
+            .ceil()
+            .max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let (u, v) = project_cropped_pitch(
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            );
+            paint_disk(image, u, v, 1.45, [244, 244, 244]);
+        }
+    }
+
+    fn synthetic_broadcast_frame() -> RgbImage {
+        let mut image = RgbImage::from_pixel(520, 280, Rgb([12, 16, 20]));
+        let mut y = 0.0;
+        while y <= PITCH_WIDTH {
+            let mut x = 0.0;
+            while x <= PITCH_LENGTH {
+                let (u, v) = project_cropped_pitch(x, y);
+                paint_disk(&mut image, u, v, 1.05, [32, 130, 46]);
+                x += 0.28;
+            }
+            y += 0.28;
+        }
+
+        let penalty_top = (PITCH_WIDTH - crate::pitch_mapping::PENALTY_AREA_WIDTH) / 2.0;
+        let penalty_bottom = penalty_top + crate::pitch_mapping::PENALTY_AREA_WIDTH;
+        let depth = crate::pitch_mapping::PENALTY_AREA_DEPTH;
+        draw_pitch_segment(&mut image, (0.0, 0.0), (PITCH_LENGTH, 0.0));
+        draw_pitch_segment(&mut image, (0.0, PITCH_WIDTH), (PITCH_LENGTH, PITCH_WIDTH));
+        draw_pitch_segment(
+            &mut image,
+            (PITCH_LENGTH / 2.0, 0.0),
+            (PITCH_LENGTH / 2.0, PITCH_WIDTH),
+        );
+        draw_pitch_segment(&mut image, (0.0, penalty_top), (depth, penalty_top));
+        draw_pitch_segment(&mut image, (depth, penalty_top), (depth, penalty_bottom));
+        draw_pitch_segment(&mut image, (0.0, penalty_bottom), (depth, penalty_bottom));
+        draw_pitch_segment(
+            &mut image,
+            (PITCH_LENGTH - depth, penalty_top),
+            (PITCH_LENGTH, penalty_top),
+        );
+        draw_pitch_segment(
+            &mut image,
+            (PITCH_LENGTH - depth, penalty_top),
+            (PITCH_LENGTH - depth, penalty_bottom),
+        );
+        draw_pitch_segment(
+            &mut image,
+            (PITCH_LENGTH - depth, penalty_bottom),
+            (PITCH_LENGTH, penalty_bottom),
+        );
+        let radius = crate::pitch_mapping::CENTER_CIRCLE_RADIUS;
+        let steps = 96;
+        for i in 0..steps {
+            let a0 = std::f64::consts::TAU * i as f64 / steps as f64;
+            let a1 = std::f64::consts::TAU * (i + 1) as f64 / steps as f64;
+            draw_pitch_segment(
+                &mut image,
+                (
+                    PITCH_LENGTH / 2.0 + radius * a0.cos(),
+                    PITCH_WIDTH / 2.0 + radius * a0.sin(),
+                ),
+                (
+                    PITCH_LENGTH / 2.0 + radius * a1.cos(),
+                    PITCH_WIDTH / 2.0 + radius * a1.sin(),
+                ),
+            );
+        }
+        image
+    }
+
+    fn grass_outline_without_lines() -> RgbImage {
+        let width = 320u32;
+        let height = 180u32;
+        let mut image = RgbImage::from_pixel(width, height, Rgb([8, 8, 10]));
+        for y in 40..150 {
+            let t = (y - 40) as f32 / 110.0;
+            let left = (30.0 + (10.0 - 30.0) * t).round() as u32;
+            let right = (290.0 + (310.0 - 290.0) * t).round() as u32;
+            for x in left..right {
+                image.put_pixel(x, y, Rgb([40, 140, 50]));
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn low_confidence_line_fit_falls_back_to_grass_outline() {
+        let image = grass_outline_without_lines();
+        let auto = calibrate_image(&image).expect("grass frame should still calibrate");
+        assert!(
+            !auto.used_pitch_lines,
+            "weak line evidence should not be treated as a pitch-line fit"
+        );
+        assert!(
+            auto.confidence < MIN_RELIABLE_LINE_CONFIDENCE,
+            "confidence {} should stay under the line-fit threshold",
+            auto.confidence
+        );
+        assert_eq!(auto.calibration.basis, CalibrationBasis::GrassEdges);
+        let scene = auto.scene.as_ref().expect("scene");
+        let grass = auto_calibration_from_scene(scene);
+        for i in 0..4 {
+            let got = auto.calibration.image_points[i].unwrap();
+            let expect = grass.image_points[i].unwrap();
+            assert!((got.x - expect.x).abs() < 1e-3 && (got.y - expect.y).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn detected_lines_round_trip_when_corners_are_offscreen() {
+        let image = synthetic_broadcast_frame();
+        let auto = calibrate_image(&image).expect("line frame should calibrate");
+        assert!(
+            auto.used_pitch_lines,
+            "expected pitch lines, confidence {}",
+            auto.confidence
+        );
+        assert!(auto.confidence >= MIN_RELIABLE_LINE_CONFIDENCE);
+        assert_eq!(auto.calibration.basis, CalibrationBasis::PitchLines);
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        for (x, y) in [
+            (52.5, 34.0),
+            (16.5, 13.84),
+            (16.5, 54.16),
+            (88.5, 13.84),
+            (88.5, 54.16),
+            (30.0, 20.0),
+            (70.0, 40.0),
+        ] {
+            let (u, v) = project_cropped_pitch(x, y);
+            let back = mapper.image_to_pitch(u, v);
+            assert!(
+                (back.x - x).abs() < 2.0 && (back.y - y).abs() < 2.0,
+                "pitch ({x}, {y}) came back as ({}, {}), error ({:.2}, {:.2}) m",
+                back.x,
+                back.y,
+                (back.x - x).abs(),
+                (back.y - y).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn manual_landmarks_override_an_automatic_calibration() {
+        let image = grass_outline_without_lines();
+        let auto = calibrate_image(&image).expect("auto");
+        let mut manual = HomographyCalibration::default();
+        manual.mode = CalibrationMode::Manual;
+        manual.basis = CalibrationBasis::ManualLandmarks;
+        manual.image_points = [
+            Some(Point2D { x: 11.0, y: 22.0 }),
+            Some(Point2D { x: 33.0, y: 22.0 }),
+            Some(Point2D { x: 44.0, y: 55.0 }),
+            Some(Point2D { x: 10.0, y: 55.0 }),
+        ];
+        let chosen = prefer_manual_calibration(&manual, auto.calibration);
+        assert_eq!(chosen.mode, CalibrationMode::Manual);
+        assert_eq!(chosen.basis, CalibrationBasis::ManualLandmarks);
+        assert!((chosen.image_points[0].unwrap().x - 11.0).abs() < 1e-6);
     }
 }

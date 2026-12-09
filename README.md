@@ -12,7 +12,7 @@ The app is a proof of concept. The description below matches what the app does n
 - **YouTube and other URLs** — Paste a URL and download it with `yt-dlp`, then load the file. See [Load a URL](#load-a-url).
 - **Object detection** — YOLOv8-style ONNX model through ONNX Runtime. Keeps COCO person (shown as Player) and sports ball (shown as Ball).
 - **Tracking** — ByteTrack-style tracker: greedy IoU matching and a constant-velocity model, with persistent IDs.
-- **Pitch mapping** — On load, the first frame is used to estimate the pitch and fill a 4-point homography. You can replace that with clicked landmarks.
+- **Pitch mapping** — On load, several frames are checked for white pitch lines (touchlines, halfway line, penalty box). A confident fit becomes the homography. A weak fit keeps the grass outline. Clicked landmarks replace either result.
 - **Auto-trim** — Suggests play segments and, by default, drops frames that do not look like a tactical wide shot before detection.
 - **Teams** — Groups outfield players by jersey colour and labels them by that colour, such as Red or Blue. A referee, or a goalkeeper in a different shirt, is left out of both teams.
 - **Match Plan** — Possession time and location, crosses, running, and a weakest-player list. This tab is selected when the app opens.
@@ -126,7 +126,7 @@ CI on GitHub Actions runs `cargo fmt --check`, `cargo check`, and `cargo test` o
 ## Usage
 
 1. **Load a clip** — **Load Video** accepts mp4, avi, mkv, mov, and webm. Or paste a URL and click **Load URL** ([details](#load-a-url)). The bundled model is already selected when you built from this repo.
-2. **Check the pitch** — Loading a clip runs automatic calibration on the first decoded frame (grass mask and white-line cues). Before analysis, Settings shows `Pitch awareness: auto-detected from the current clip` when that succeeds, or `no automatic mapping yet, manual landmarks still available` when it does not. If the guess looks wrong, check **Edit pitch landmarks**, pick four visible landmarks, and click them on the video. **Clear Calibration** drops the automatic points. After a successful run, Settings shows `Pitch mapping: Automatic` or `Pitch mapping: Manual`. Analysis uses the calibration when all four points are set, and otherwise tries the first frame of the selected range again.
+2. **Check the pitch** — Loading a clip samples a few frames and fits a homography to white pitch lines when that fit is at least 60% confident. Below that, it keeps the rough grass outline and says so in Settings. Before analysis, Settings shows `Pitch awareness: auto-detected from the current clip` when a mapping exists, or `no automatic mapping yet, manual landmarks still available` when it does not. If the guess looks wrong, check **Edit pitch landmarks**, pick four visible landmarks, and click them on the video. The first click switches the mapping to manual. **Re-run auto calibration** restores the automatic fit. **Clear Calibration** drops the points. After a successful run, Settings shows `Pitch mapping: Automatic` or `Pitch mapping: Manual`. Analysis uses the calibration when all four points are set, and otherwise tries the selected range again.
 3. **Optional trim** — **Auto-trim non-play shots** is on by default. The bottom bar shows the suggested segments; drag the edges, or turn segments off. **Mark Start** / **Mark End** limit the range that is considered.
 4. **Run Analysis** — Bottom bar. The button stays disabled until a video and a model are loaded, a pitch calibration or a trim segment exists, and no other background job is running. The confidence slider in Settings defaults to 0.35.
 5. **Read the tabs** — Right-hand panel, left to right: **Match Plan** (default), **4-View**, **Coach**, **Insights**, **Tracking**, **Heatmaps**, **Pitch View**, **Report**. How to read the main numbers is in [Reading the outputs](#reading-the-outputs).
@@ -259,7 +259,7 @@ ffmpeg-next decoder                    latest frame only
 up to 3,000 RGB frames in memory       detection + tracker, no metrics
         |
         v
-first frame -> pitch awareness (grass / lines) -> homography
+sampled frames -> pitch lines, or the grass outline if that fit is weak -> homography
         |
         v
 auto-trim, then YOLOv8 ONNX (ort) -> boxes (player, ball)
@@ -287,11 +287,11 @@ Live Watch stops after tracking. It does not run pitch metrics.
 
 - **Frame cap and memory.** Loading a video decodes at most 3,000 frames and keeps every one as a full RGB image in memory. At 30 fps that is about 100 seconds. A longer file is cut off; the video line in Settings can still show the file’s full duration and frame rate, because those come from the container probe. A 1280×720 frame is about 2.7 MB, so 3,000 of them are on the order of 8 GB before detection starts. Analysis then copies the selected range again.
 - **Teams from shirt colour.** Outfield players are clustered by torso colour in a perceptual space (CIE Lab) after grass-green pixels are dropped. Each track keeps one label for the clip, by a majority vote of its frames, so the two sides do not have to be the same size and a player far up the pitch is not flipped for position. A shirt that matches neither kit is a goalkeeper when that player stays in a penalty area, and a referee otherwise. The detector’s own Referee class is also left out of possession and pressing. A fully green shirt can be mistaken for the pitch. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
-- **One camera.** A single broadcast-style angle. The automatic homography treats the visible grass as one pitch.
-- **Calibration can be wrong.** It is filled in on load from the first frame, not typed in by hand. Tight shots, crowds, or a weak grass mask leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
+- **One camera.** A single broadcast-style angle. Line calibration uses the visible white markings on that view. When those lines are not confident, the homography falls back to the visible grass.
+- **Calibration can be wrong.** A confident line fit uses known pitch marks (halfway line, penalty box, touchlines) and is the one to trust for metres. A low-confidence result is only the grass outline, so distances stay approximate. Tight shots and crowds can leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
 - **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
 - **Ball.** The nano model often misses the ball. A lower ball threshold and a straight-line fill cover a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box.
-- **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
+- **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A ball above a nearby outfield player's hips is treated as airborne: the pitch view puts it at that player's feet, and that frame is not a ground touch. Referees and colour-classified goalkeepers are not carriers. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.
 - **Live Watch is macOS-only** and does not produce the match metrics. Other platforms still build and run clip analysis.
 - **No audio.**

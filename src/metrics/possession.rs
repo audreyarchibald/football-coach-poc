@@ -2,7 +2,7 @@
 
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::coach::{eligible_outfield_player, TrackRole};
-use crate::pitch_mapping::{pitch_distance, PitchMapper};
+use crate::pitch_mapping::{pitch_distance, project_ball, PitchMapper};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,8 +33,29 @@ pub fn compute_possession(
         let Some(ball) = ft.tracks.iter().find(|t| t.class_id == COCO_SPORTS_BALL) else {
             continue;
         };
-        let ball_pitch =
-            mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        // Same outfield check as the touch itself: a referee or a colour-classified
+        // goalkeeper is not a ground position for an airborne ball.
+        let players: Vec<(f32, f32, f32, f32)> = ft
+            .tracks
+            .iter()
+            .filter(|track| {
+                eligible_outfield_player(
+                    &track.class_name,
+                    track_roles.get(&track.track_id).copied(),
+                )
+            })
+            .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
+            .collect();
+        let ball_projection = project_ball(
+            mapper,
+            (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
+            &players,
+        );
+        // An airborne ball has no ground contact, so its box bottom is not a touch.
+        if !ball_projection.on_ground {
+            continue;
+        }
+        let ball_pitch = ball_projection.pitch;
         if !ball_pitch.x.is_finite() || !ball_pitch.y.is_finite() {
             continue;
         }
@@ -185,6 +206,32 @@ mod tests {
             }],
             track_classes: HashMap::new(),
             total_tracks: 4,
+        };
+        let mut roles = HashMap::new();
+        roles.insert(4, TrackRole::Goalkeeper);
+
+        let events = compute_possession(&tracking, &mapper, &roles);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].player_track_id, 1);
+    }
+
+    #[test]
+    fn airborne_check_does_not_use_a_goalkeeper_as_the_carrier() {
+        let mapper = identity_mapper();
+        let tracking = TrackingResult {
+            frame_tracks: vec![FrameTracks {
+                frame_index: 0,
+                timestamp_secs: 0.0,
+                tracks: vec![
+                    tracked(99, COCO_SPORTS_BALL, "Ball", 10.0, 10.0),
+                    // Standing under a high ball in the image, but not an outfield player.
+                    tracked(4, 0, "Player", 10.0, 40.0),
+                    tracked(1, 0, "Player", 12.0, 10.0),
+                ],
+            }],
+            track_classes: HashMap::new(),
+            total_tracks: 3,
         };
         let mut roles = HashMap::new();
         roles.insert(4, TrackRole::Goalkeeper);

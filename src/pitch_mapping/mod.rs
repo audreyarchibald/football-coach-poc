@@ -28,6 +28,17 @@ pub enum CalibrationMode {
     Automatic,
 }
 
+/// What evidence produced the current calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CalibrationBasis {
+    #[default]
+    ManualLandmarks,
+    /// White pitch lines matched to the metre model.
+    PitchLines,
+    /// Visible grass edges, used when line evidence is too weak.
+    GrassEdges,
+}
+
 impl std::fmt::Display for CalibrationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -221,7 +232,18 @@ impl std::fmt::Display for PitchArea {
     }
 }
 
+/// One image point paired with its pitch-model location in metres.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CalibrationCorrespondence {
+    pub image: Point2D,
+    pub pitch: Point2D,
+}
+
 /// Four image-to-pitch correspondences for manual or automatic homography calibration.
+///
+/// Automatic line fits also keep every supporting keypoint in
+/// `line_correspondences`. Manual correction clears that list and uses the
+/// four editable landmarks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomographyCalibration {
     /// Four clicked or auto-generated points in the image (pixel coords)
@@ -231,6 +253,14 @@ pub struct HomographyCalibration {
     /// When present, use these pitch points directly instead of named landmarks.
     pub explicit_pitch_points: Option<[Point2D; 4]>,
     pub mode: CalibrationMode,
+    /// Extra keypoints used by an automatic line fit. Ignored after a manual edit.
+    #[serde(default)]
+    pub line_correspondences: Vec<CalibrationCorrespondence>,
+    /// 0..1 quality of an automatic fit. Empty for a hand-set calibration.
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub basis: CalibrationBasis,
 }
 
 impl HomographyCalibration {
@@ -287,6 +317,45 @@ impl HomographyCalibration {
             ],
             explicit_pitch_points: Some(pitch_points),
             mode: CalibrationMode::Automatic,
+            line_correspondences: Vec::new(),
+            confidence: None,
+            basis: CalibrationBasis::GrassEdges,
+        }
+    }
+
+    /// Pitch metres shown for one of the four editable slots.
+    pub fn pitch_point_for_slot(&self, index: usize) -> Point2D {
+        self.explicit_pitch_points
+            .map(|points| points[index])
+            .unwrap_or_else(|| self.reference_points[index].pitch_point())
+    }
+
+    /// A click or landmark change takes over from the automatic fit.
+    pub fn begin_manual_correction(&mut self) {
+        self.mode = CalibrationMode::Manual;
+        self.basis = CalibrationBasis::ManualLandmarks;
+        self.line_correspondences.clear();
+        self.confidence = None;
+    }
+
+    pub fn summary(&self) -> String {
+        match self.basis {
+            CalibrationBasis::PitchLines => {
+                let confidence = self.confidence.unwrap_or(0.0) * 100.0;
+                let count = self.line_correspondences.len().max(self.completion_count());
+                format!(
+                    "Pitch lines {confidence:.0}% confidence ({count} landmarks). Distances use the line fit. Edit a landmark to correct it."
+                )
+            }
+            CalibrationBasis::GrassEdges => {
+                let confidence = self.confidence.unwrap_or(0.0) * 100.0;
+                format!(
+                    "Grass outline only (line fit {confidence:.0}%). Distances are approximate until you set 4 landmarks."
+                )
+            }
+            CalibrationBasis::ManualLandmarks => {
+                "Manual landmarks. These clicks override automatic calibration.".to_string()
+            }
         }
     }
 }
@@ -303,6 +372,88 @@ impl Default for HomographyCalibration {
             ],
             explicit_pitch_points: None,
             mode: CalibrationMode::Manual,
+            line_correspondences: Vec::new(),
+            confidence: None,
+            basis: CalibrationBasis::ManualLandmarks,
+        }
+    }
+}
+
+/// Fit a homography from image/pitch pairs and wrap it in a mapper.
+pub fn mapper_from_correspondences(pairs: &[(Point2D, Point2D)]) -> Result<PitchMapper> {
+    if pairs.len() < 4 {
+        return Err(anyhow::anyhow!(
+            "Homography needs at least 4 correspondences"
+        ));
+    }
+    let mut calibration = HomographyCalibration::default();
+    calibration.mode = CalibrationMode::Automatic;
+    calibration.basis = CalibrationBasis::PitchLines;
+    calibration.confidence = Some(1.0);
+    calibration.line_correspondences = pairs
+        .iter()
+        .map(|(image, pitch)| CalibrationCorrespondence {
+            image: *image,
+            pitch: *pitch,
+        })
+        .collect();
+    PitchMapper::from_calibration(calibration)
+}
+
+/// Where a ball box lands on the pitch plane, and whether that point is trustworthy.
+#[derive(Debug, Clone, Copy)]
+pub struct BallProjection {
+    pub pitch: Point2D,
+    /// False when the ball is clearly above a nearby player's feet.
+    pub on_ground: bool,
+}
+
+/// Project a ball onto the pitch.
+///
+/// The bottom of a player box is their feet, so it lies on the ground plane.
+/// The bottom of a ball box only does when the ball is at foot height. When the
+/// ball is clearly above a nearby player's hips, the ground location of the
+/// play is that player's feet and `on_ground` is false.
+pub fn project_ball(
+    mapper: &PitchMapper,
+    ball: (f32, f32, f32, f32),
+    players: &[(f32, f32, f32, f32)],
+) -> BallProjection {
+    let (x1, y1, x2, y2) = ball;
+    let ground = mapper.bbox_to_pitch(x1, y1, x2, y2);
+    let ball_cx = (x1 + x2) * 0.5;
+    let mut nearest_feet: Option<(f32, Point2D)> = None;
+    for &(px1, py1, px2, py2) in players {
+        let width = (px2 - px1).abs().max(1.0);
+        let height = (py2 - py1).abs().max(1.0);
+        let player_cx = (px1 + px2) * 0.5;
+        let dx = (ball_cx - player_cx).abs();
+        let gate = width.max(height * 0.45) * 1.6;
+        if dx > gate {
+            continue;
+        }
+        let hip_y = py1 + height * 0.55;
+        if y2 >= hip_y {
+            continue;
+        }
+        if nearest_feet
+            .as_ref()
+            .map(|(best_dx, _)| dx < *best_dx)
+            .unwrap_or(true)
+        {
+            nearest_feet = Some((dx, mapper.bbox_to_pitch(px1, py1, px2, py2)));
+        }
+    }
+
+    if let Some((_, feet)) = nearest_feet {
+        BallProjection {
+            pitch: feet,
+            on_ground: false,
+        }
+    } else {
+        BallProjection {
+            pitch: ground,
+            on_ground: true,
         }
     }
 }
@@ -318,11 +469,29 @@ pub struct PitchMapper {
 }
 
 impl PitchMapper {
-    /// Compute homography from 4 point correspondences
-    /// Uses DLT (Direct Linear Transform) algorithm
+    /// Compute homography from the calibration's correspondences.
+    ///
+    /// An automatic line fit uses every detected keypoint. Manual mode, and the
+    /// grass-edge fallback, use the four stored points.
     pub fn from_calibration(calibration: HomographyCalibration) -> Result<Self> {
-        let (image_points, pitch_points) = calibration.correspondences()?;
-        let h = compute_homography(&image_points, &pitch_points)?;
+        let h = if calibration.mode == CalibrationMode::Automatic
+            && calibration.line_correspondences.len() >= 4
+        {
+            let src: Vec<Point2D> = calibration
+                .line_correspondences
+                .iter()
+                .map(|pair| pair.image)
+                .collect();
+            let dst: Vec<Point2D> = calibration
+                .line_correspondences
+                .iter()
+                .map(|pair| pair.pitch)
+                .collect();
+            fit_homography(&src, &dst)?
+        } else {
+            let (image_points, pitch_points) = calibration.correspondences()?;
+            fit_homography(&image_points, &pitch_points)?
+        };
         let inv = h
             .try_inverse()
             .ok_or_else(|| anyhow::anyhow!("Homography matrix is singular"))?;
@@ -364,24 +533,35 @@ impl PitchMapper {
     }
 }
 
-/// Compute 3x3 homography using DLT with 4 point correspondences
-fn compute_homography(src: &[Point2D; 4], dst: &[Point2D; 4]) -> Result<Matrix3<f64>> {
-    // Use a 9x9 matrix (8 DLT rows + 1 zero row) so the SVD's V^T is 9x9
-    // and we can safely take row(8) as the null-space vector. With nalgebra's
-    // thin SVD on an 8x9 matrix, V^T would only be 8x9 and row(8) panics.
-    let mut a = nalgebra::DMatrix::<f64>::zeros(9, 9);
+/// Least-squares homography from N>=4 image points (`src`) to pitch metres (`dst`).
+///
+/// Hartley normalization keeps the DLT stable when pixels and metres have very
+/// different scales. Four exact correspondences determine a homography; extra
+/// keypoints pull the fit toward the pitch lines that are actually visible.
+pub(crate) fn fit_homography(src: &[Point2D], dst: &[Point2D]) -> Result<Matrix3<f64>> {
+    if src.len() != dst.len() || src.len() < 4 {
+        return Err(anyhow::anyhow!(
+            "Homography needs at least 4 correspondences"
+        ));
+    }
 
-    for i in 0..4 {
-        let (sx, sy) = (src[i].x, src[i].y);
-        let (dx, dy) = (dst[i].x, dst[i].y);
+    let (src_n, t_src) = normalize_points(src)?;
+    let (dst_n, t_dst) = normalize_points(dst)?;
+    let count = src_n.len();
+    // Pad to at least 9 rows. nalgebra's thin SVD on an 8x9 matrix does not
+    // expose the 9th right-singular vector, which is the DLT solution.
+    let rows = (count * 2).max(9);
+    let mut a = nalgebra::DMatrix::<f64>::zeros(rows, 9);
 
+    for i in 0..count {
+        let (sx, sy) = (src_n[i].x, src_n[i].y);
+        let (dx, dy) = (dst_n[i].x, dst_n[i].y);
         if !sx.is_finite() || !sy.is_finite() || !dx.is_finite() || !dy.is_finite() {
             return Err(anyhow::anyhow!("Non-finite point in homography input"));
         }
 
         let row1 = i * 2;
         let row2 = i * 2 + 1;
-
         a[(row1, 0)] = -sx;
         a[(row1, 1)] = -sy;
         a[(row1, 2)] = -1.0;
@@ -399,25 +579,75 @@ fn compute_homography(src: &[Point2D; 4], dst: &[Point2D; 4]) -> Result<Matrix3<
 
     let svd = a.svd(true, true);
     let v_t = svd.v_t.ok_or_else(|| anyhow::anyhow!("SVD failed"))?;
-    if v_t.nrows() < 9 || v_t.ncols() < 9 {
+    if v_t.ncols() < 9 || v_t.nrows() == 0 {
         return Err(anyhow::anyhow!(
             "SVD returned unexpected V^T shape: {}x{}",
             v_t.nrows(),
             v_t.ncols()
         ));
     }
-    let h_vec = v_t.row(8);
-
-    let h = Matrix3::new(
+    let mut singular_index = 0usize;
+    let mut smallest = f64::MAX;
+    for (index, value) in svd.singular_values.iter().enumerate() {
+        if index < v_t.nrows() && *value < smallest {
+            smallest = *value;
+            singular_index = index;
+        }
+    }
+    let h_vec = v_t.row(singular_index);
+    let h_norm = Matrix3::new(
         h_vec[0], h_vec[1], h_vec[2], h_vec[3], h_vec[4], h_vec[5], h_vec[6], h_vec[7], h_vec[8],
     );
-
+    let t_dst_inv = t_dst
+        .try_inverse()
+        .ok_or_else(|| anyhow::anyhow!("Failed to invert destination normalization"))?;
+    let h = t_dst_inv * h_norm * t_src;
     let scale = h[(2, 2)];
-    if !scale.is_finite() || scale.abs() < 1e-10 {
+    if !scale.is_finite() || scale.abs() < 1e-12 {
         return Err(anyhow::anyhow!("Degenerate homography"));
     }
+    let h = h / scale;
+    if h.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow::anyhow!("Non-finite homography"));
+    }
+    Ok(h)
+}
 
-    Ok(h / scale)
+fn normalize_points(points: &[Point2D]) -> Result<(Vec<Point2D>, Matrix3<f64>)> {
+    let count = points.len() as f64;
+    let mean_x = points.iter().map(|point| point.x).sum::<f64>() / count;
+    let mean_y = points.iter().map(|point| point.y).sum::<f64>() / count;
+    let mean_dist = points
+        .iter()
+        .map(|point| (point.x - mean_x).hypot(point.y - mean_y))
+        .sum::<f64>()
+        / count;
+    if !mean_dist.is_finite() || mean_dist < 1e-9 {
+        return Err(anyhow::anyhow!("Homography points are degenerate"));
+    }
+    let scale = std::f64::consts::SQRT_2 / mean_dist;
+    let transform = Matrix3::new(
+        scale,
+        0.0,
+        -scale * mean_x,
+        0.0,
+        scale,
+        -scale * mean_y,
+        0.0,
+        0.0,
+        1.0,
+    );
+    let normalized = points
+        .iter()
+        .map(|point| {
+            let mapped = transform * Vector3::new(point.x, point.y, 1.0);
+            Point2D {
+                x: mapped[0] / mapped[2],
+                y: mapped[1] / mapped[2],
+            }
+        })
+        .collect();
+    Ok((normalized, transform))
 }
 
 /// Compute Euclidean distance between two pitch points (meters)
@@ -457,5 +687,134 @@ pub fn classify_pitch_area(pos: &Point2D) -> PitchArea {
         (2, 1) => PitchArea::AttackingCenter,
         (2, 2) => PitchArea::AttackingRight,
         _ => PitchArea::MiddleCenter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broadcast_project(x: f64, y: f64) -> Point2D {
+        let denom = 0.0012 * x + 0.0018 * y + 1.0;
+        Point2D {
+            x: (2.4 * x + 0.25 * y + 40.0) / denom,
+            y: (0.05 * x + 2.1 * y + 25.0) / denom,
+        }
+    }
+
+    #[test]
+    fn homography_from_synthetic_keypoints_round_trips_within_tolerance() {
+        let pitch_points = [
+            Point2D { x: 0.0, y: 0.0 },
+            Point2D { x: 105.0, y: 0.0 },
+            Point2D { x: 105.0, y: 68.0 },
+            Point2D { x: 0.0, y: 68.0 },
+            Point2D { x: 52.5, y: 0.0 },
+            Point2D { x: 52.5, y: 68.0 },
+            Point2D { x: 16.5, y: 13.84 },
+            Point2D { x: 16.5, y: 54.16 },
+            Point2D { x: 88.5, y: 13.84 },
+            Point2D { x: 88.5, y: 54.16 },
+            Point2D { x: 52.5, y: 34.0 },
+        ];
+        let pairs: Vec<(Point2D, Point2D)> = pitch_points
+            .iter()
+            .map(|pitch| (broadcast_project(pitch.x, pitch.y), *pitch))
+            .collect();
+
+        let mapper = mapper_from_correspondences(&pairs).unwrap();
+        for (image, pitch) in &pairs {
+            let back = mapper.image_to_pitch(image.x, image.y);
+            assert!(
+                (back.x - pitch.x).abs() < 0.05 && (back.y - pitch.y).abs() < 0.05,
+                "keypoint ({}, {}) came back as ({}, {})",
+                pitch.x,
+                pitch.y,
+                back.x,
+                back.y
+            );
+        }
+
+        let held_out = Point2D { x: 30.0, y: 20.0 };
+        let held_image = broadcast_project(held_out.x, held_out.y);
+        let back = mapper.image_to_pitch(held_image.x, held_image.y);
+        assert!(
+            (back.x - held_out.x).abs() < 0.05 && (back.y - held_out.y).abs() < 0.05,
+            "held-out metres ({}, {}), got ({}, {})",
+            held_out.x,
+            held_out.y,
+            back.x,
+            back.y
+        );
+        let image_again = mapper.pitch_to_image(held_out.x, held_out.y);
+        assert!(
+            (image_again.x - held_image.x).abs() < 0.05
+                && (image_again.y - held_image.y).abs() < 0.05,
+            "pixel round-trip drifted to ({}, {})",
+            image_again.x,
+            image_again.y
+        );
+
+        let mut manual = HomographyCalibration::default();
+        manual.image_points = [
+            Some(broadcast_project(0.0, 0.0)),
+            Some(broadcast_project(PITCH_LENGTH, 0.0)),
+            Some(broadcast_project(PITCH_LENGTH, PITCH_WIDTH)),
+            Some(broadcast_project(0.0, PITCH_WIDTH)),
+        ];
+        let manual_mapper = PitchMapper::from_calibration(manual).unwrap();
+        let manual_back = manual_mapper.image_to_pitch(held_image.x, held_image.y);
+        assert!(
+            (manual_back.x - held_out.x).abs() < 0.05 && (manual_back.y - held_out.y).abs() < 0.05,
+            "manual 4-corner homography drifted to ({}, {})",
+            manual_back.x,
+            manual_back.y
+        );
+    }
+
+    #[test]
+    fn airborne_ball_uses_carrier_feet_and_grounded_ball_stays_on_its_box() {
+        let mapper = PitchMapper::from_calibration(HomographyCalibration::from_auto_detected(
+            [
+                Point2D { x: 0.0, y: 0.0 },
+                Point2D { x: 100.0, y: 0.0 },
+                Point2D { x: 100.0, y: 68.0 },
+                Point2D { x: 0.0, y: 68.0 },
+            ],
+            [
+                Point2D { x: 0.0, y: 0.0 },
+                Point2D { x: 100.0, y: 0.0 },
+                Point2D { x: 100.0, y: 68.0 },
+                Point2D { x: 0.0, y: 68.0 },
+            ],
+        ))
+        .unwrap();
+        let player = (10.0, 20.0, 16.0, 48.0);
+        let airborne = project_ball(&mapper, (12.0, 8.0, 15.0, 16.0), &[player]);
+        assert!(!airborne.on_ground);
+        assert!((airborne.pitch.x - 13.0).abs() < 0.05);
+        assert!((airborne.pitch.y - 48.0).abs() < 0.05);
+
+        let grounded = project_ball(&mapper, (12.0, 36.0, 15.0, 46.0), &[player]);
+        assert!(grounded.on_ground);
+        assert!((grounded.pitch.x - 13.5).abs() < 0.05);
+        assert!((grounded.pitch.y - 46.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn manual_correction_discards_the_automatic_line_fit() {
+        let mut calibration = HomographyCalibration::default();
+        calibration.mode = CalibrationMode::Automatic;
+        calibration.basis = CalibrationBasis::PitchLines;
+        calibration.confidence = Some(0.91);
+        calibration.line_correspondences = vec![CalibrationCorrespondence {
+            image: Point2D { x: 1.0, y: 2.0 },
+            pitch: Point2D { x: 52.5, y: 0.0 },
+        }];
+        calibration.begin_manual_correction();
+        assert_eq!(calibration.mode, CalibrationMode::Manual);
+        assert_eq!(calibration.basis, CalibrationBasis::ManualLandmarks);
+        assert!(calibration.line_correspondences.is_empty());
+        assert!(calibration.confidence.is_none());
     }
 }

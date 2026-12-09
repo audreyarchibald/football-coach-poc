@@ -7,11 +7,13 @@ use crate::library::{LibraryItem, MediaLibrary};
 use crate::live_capture::{CaptureSource, CaptureTarget, ScreenCapture};
 use crate::metrics::ClipMetrics;
 use crate::pitch_awareness::{
-    auto_calibration_from_scene, build_detection_sampling_plan, detect_relevant_segments,
+    auto_calibrate_frames, build_detection_sampling_plan, detect_relevant_segments,
     expand_sampled_frame_indices, filter_pitch_frames, infer_scene_awareness,
-    is_tactical_wide_shot, PitchTrimSuggestion, SceneAwareness,
+    is_tactical_wide_shot, prefer_manual_calibration, PitchTrimSuggestion, SceneAwareness,
 };
-use crate::pitch_mapping::{HomographyCalibration, PitchMapper, PitchReferencePoint};
+use crate::pitch_mapping::{
+    CalibrationMode, HomographyCalibration, PitchMapper, PitchReferencePoint,
+};
 use crate::tactical_insights::TacticalInsight;
 use crate::tracker::{FrameTracks, TrackingResult};
 use crate::video_processor::{VideoFrame, VideoInfo};
@@ -838,12 +840,10 @@ impl CoachApp {
                     self.homography_calibration = HomographyCalibration::default();
                     self.selected_reference_point = 0;
 
-                    if let Some(frame) = self.frames.first() {
-                        if let Some(scene) = infer_scene_awareness(frame) {
-                            self.scene_awareness = Some(scene.clone());
-                            self.homography_calibration = auto_calibration_from_scene(&scene);
-                            self.auto_pitch_ready = true;
-                        }
+                    if let Some(auto) = auto_calibrate_frames(&self.frames) {
+                        self.scene_awareness = auto.scene.clone();
+                        self.homography_calibration = auto.calibration;
+                        self.auto_pitch_ready = self.homography_calibration.is_ready();
                     }
                 }
                 AnalysisMessage::DetectionsDone(dets) => {
@@ -1257,14 +1257,17 @@ impl CoachApp {
                 ))
                 .ok();
 
-                let effective_calibration = if calibration.is_ready() {
-                    calibration
-                } else {
-                    match scene {
-                        Some(scene) => auto_calibration_from_scene(&scene),
-                        None => calibration,
-                    }
-                };
+                let effective_calibration =
+                    if calibration.mode == CalibrationMode::Manual && calibration.is_ready() {
+                        calibration
+                    } else if calibration.is_ready() {
+                        calibration
+                    } else {
+                        let automatic = auto_calibrate_frames(&frames)
+                            .map(|auto| auto.calibration)
+                            .unwrap_or_default();
+                        prefer_manual_calibration(&calibration, automatic)
+                    };
 
                 let mapper = match PitchMapper::from_calibration(effective_calibration) {
                     Ok(m) => m,
