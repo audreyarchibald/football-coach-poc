@@ -21,6 +21,7 @@ pub enum InsightCategory {
     Possession,
     Movement,
     Formation,
+    Events,
     General,
 }
 
@@ -31,6 +32,7 @@ impl std::fmt::Display for InsightCategory {
             InsightCategory::Possession => write!(f, "Possession"),
             InsightCategory::Movement => write!(f, "Movement"),
             InsightCategory::Formation => write!(f, "Formation"),
+            InsightCategory::Events => write!(f, "Events"),
             InsightCategory::General => write!(f, "General"),
         }
     }
@@ -61,6 +63,9 @@ pub fn generate_insights(metrics: &ClipMetrics) -> Vec<TacticalInsight> {
 
     // --- Coach insights ---
     generate_coach_insights(metrics, &mut insights);
+
+    // --- Pass and shot insights ---
+    generate_event_insights(metrics, &mut insights);
 
     // --- General clip info ---
     insights.push(TacticalInsight {
@@ -413,5 +418,104 @@ fn generate_coach_insights(metrics: &ClipMetrics, insights: &mut Vec<TacticalIns
                 importance: Importance::High,
             });
         }
+    }
+}
+
+fn generate_event_insights(metrics: &ClipMetrics, insights: &mut Vec<TacticalInsight>) {
+    use crate::metrics::events::PassOutcome;
+
+    let events = &metrics.events;
+    if events.passes.is_empty() && events.shots.is_empty() {
+        return;
+    }
+
+    for team_stats in &events.by_team {
+        let name = team_label(team_stats.team, &metrics.coach_metrics);
+        if team_stats.passes.attempted > 0 {
+            let low_completion =
+                team_stats.passes.completion_pct < 60.0 && team_stats.passes.attempted >= 3;
+            insights.push(TacticalInsight {
+                category: InsightCategory::Events,
+                title: format!(
+                    "{} pass completion {:.0}%",
+                    name, team_stats.passes.completion_pct
+                ),
+                description: format!(
+                    "{} completed {} of {} passes, with {} intercepted. A pass counts as completed when the next player to control the ball is a teammate.",
+                    name,
+                    team_stats.passes.completed,
+                    team_stats.passes.attempted,
+                    team_stats.passes.intercepted
+                ),
+                importance: if low_completion {
+                    Importance::High
+                } else {
+                    Importance::Medium
+                },
+            });
+        }
+        if team_stats.shots > 0 {
+            let noun = if team_stats.shots == 1 {
+                "shot"
+            } else {
+                "shots"
+            };
+            insights.push(TacticalInsight {
+                category: InsightCategory::Events,
+                title: format!("{} recorded {} {}", name, team_stats.shots, noun),
+                description: format!(
+                    "{} had {} {} that traveled quickly toward a goal and finished at the goal line. Open the Events tab and click one to jump the video there.",
+                    name, team_stats.shots, noun
+                ),
+                importance: Importance::High,
+            });
+        }
+    }
+
+    if let Some(leader) = events
+        .by_player
+        .iter()
+        .filter(|player| player.passes.attempted > 0)
+        .max_by(|a, b| {
+            a.passes
+                .completed
+                .cmp(&b.passes.completed)
+                .then(a.passes.attempted.cmp(&b.passes.attempted))
+                .then(b.track_id.cmp(&a.track_id))
+        })
+    {
+        insights.push(TacticalInsight {
+            category: InsightCategory::Events,
+            title: format!("Most completed passes: Player #{}", leader.track_id),
+            description: format!(
+                "Player #{} completed {} of {} passes ({:.0}%).",
+                leader.track_id,
+                leader.passes.completed,
+                leader.passes.attempted,
+                leader.passes.completion_pct
+            ),
+            importance: Importance::Medium,
+        });
+    }
+
+    let intercepted = events
+        .passes
+        .iter()
+        .filter(|pass| pass.outcome == PassOutcome::Intercepted)
+        .count();
+    if intercepted > 0 {
+        let noun = if intercepted == 1 { "pass" } else { "passes" };
+        insights.push(TacticalInsight {
+            category: InsightCategory::Events,
+            title: format!("{intercepted} intercepted {noun}"),
+            description: format!(
+                "{intercepted} {noun} ended with an opponent taking the next touch. Those are turnovers the passing side gave away in this clip."
+            ),
+            importance: if intercepted >= 2 {
+                Importance::High
+            } else {
+                Importance::Medium
+            },
+        });
     }
 }

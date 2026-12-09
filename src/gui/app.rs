@@ -99,6 +99,7 @@ enum AnalysisMessage {
 pub enum AnalysisTab {
     Coach,
     MatchPlan,
+    Events,
     FourView,
     Tracking,
     Heatmaps,
@@ -270,6 +271,33 @@ impl CoachApp {
         if !self.frames.is_empty() {
             self.current_frame_idx = displayed_idx.min(self.frames.len() - 1);
         }
+    }
+
+    /// Jump playback to a detected event and pause. Uses the source frame index
+    /// when that frame is loaded, otherwise the closest timestamp.
+    pub fn seek_to_event(&mut self, frame_index: u64, timestamp_secs: f64) {
+        if self.frames.is_empty() {
+            return;
+        }
+        if let Some(idx) = self
+            .frames
+            .iter()
+            .position(|frame| frame.index == frame_index)
+        {
+            self.current_frame_idx = idx;
+        } else {
+            let mut best = 0usize;
+            let mut best_dt = f64::MAX;
+            for (idx, frame) in self.frames.iter().enumerate() {
+                let dt = (frame.timestamp_secs - timestamp_secs).abs();
+                if dt < best_dt {
+                    best_dt = dt;
+                    best = idx;
+                }
+            }
+            self.current_frame_idx = best;
+        }
+        self.is_playing = false;
     }
 
     pub fn advance_playback_frame(&mut self) {

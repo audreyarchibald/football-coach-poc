@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml)
 
-A Rust desktop application for football (soccer) tactical analysis. Load a short clip (or a YouTube URL), detect players and the ball, track them, map them onto a 2D pitch, and read coach-facing outputs: possession, heatmaps, pressing, movement, and a plain-text report.
+A Rust desktop application for football (soccer) tactical analysis. Load a short clip (or a YouTube URL), detect players and the ball, track them, map them onto a 2D pitch, and read coach-facing outputs: possession, passes and shots, heatmaps, pressing, movement, and a plain-text report.
 
 The app is a proof of concept. The description below matches what the app does now.
 
@@ -15,11 +15,12 @@ The app is a proof of concept. The description below matches what the app does n
 - **Pitch mapping** — On load, several frames are checked for white pitch lines (touchlines, halfway line, penalty box). A confident fit becomes the homography. A weak fit keeps the grass outline. Clicked landmarks replace either result.
 - **Auto-trim** — Suggests play segments and, by default, drops frames that do not look like a tactical wide shot before detection.
 - **Teams** — Groups outfield players by jersey colour and labels them by that colour, such as Red or Blue. A referee, or a goalkeeper in a different shirt, is left out of both teams.
+- **Events** — Passes (completed or intercepted) and shots. Open the Events tab and click a row to jump the video to that moment.
 - **Match Plan** — Possession time and location, crosses, running, and a weakest-player list. This tab is selected when the app opens.
 - **4-View** — The same moment in four panes: full frame, ball zoom, weakest-player zoom, and a top-down pitch.
 - **Coach** — Team shape, line spacing, ball context, and structural alerts.
 - **Heatmaps, tracking, pitch view, insights, report** — Occupancy grids, per-player distance and speed, a top-down diagram, rule-based sentences, and a text report.
-- **Export** — JSON of tracks, metrics, and insights after analysis finishes.
+- **Export** — JSON of tracks, metrics, and insights after analysis finishes. Passes and shots are included with the metrics.
 - **Local media library** — Copies an original into an app library, or renders the kept segments as a trimmed `.mp4`.
 - **Live Watch** — On macOS, capture a display or window and run detection and tracking on it. Linux and Windows builds leave the control disabled.
 
@@ -228,6 +229,7 @@ football-coach-poc/
       match_analysis.rs     # Possession, crosses, running, weakest players
       movement.rs
       possession.rs         # Proximity touches
+      events.rs             # Passes and shots
       pressing.rs
     tactical_insights/      # Rule-based sentences
       mod.rs
@@ -271,7 +273,7 @@ ByteTrack -> track ids
 homography -> metres on a 105 x 68 pitch
         |
         v
-metrics -> heatmap, movement, possession, pressing,
+metrics -> heatmap, movement, possession, pressing, passes and shots,
            coach structure, match plan
         |
         v
@@ -292,6 +294,7 @@ Live Watch stops after tracking. It does not run pitch metrics.
 - **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
 - **Ball.** The nano model often misses the ball. A lower ball threshold and a straight-line fill cover a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box.
 - **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A ball above a nearby outfield player's hips is treated as airborne: the pitch view puts it at that player's feet, and that frame is not a ground touch. Referees and colour-classified goalkeepers are not carriers. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
+- **Passes and shots.** A pass is the next grounded control after an outfield player releases the ball. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth. The Events tab lists them. A detector referee, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.
 - **Live Watch is macOS-only** and does not produce the match metrics. Other platforms still build and run clip analysis.
 - **No audio.**

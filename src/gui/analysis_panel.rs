@@ -431,6 +431,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         let tabs = [
             (AnalysisTab::MatchPlan, "Match Plan"),
+            (AnalysisTab::Events, "Events"),
             (AnalysisTab::FourView, "4-View"),
             (AnalysisTab::Coach, "Coach"),
             (AnalysisTab::Insights, "Insights"),
@@ -458,6 +459,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
     // --- Tab content ---
     egui::ScrollArea::vertical().show(ui, |ui| match app.active_tab {
         AnalysisTab::MatchPlan => show_match_plan_tab(app, ui),
+        AnalysisTab::Events => show_events_tab(app, ui),
         AnalysisTab::FourView => show_four_view_tab(app, ui),
         AnalysisTab::Coach => show_coach_tab(app, ui),
         AnalysisTab::Insights => show_insights_tab(app, ui),
@@ -466,6 +468,148 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
         AnalysisTab::PitchView => show_pitch_view_tab(app, ui),
         AnalysisTab::Report => show_report_tab(app, ui),
     });
+}
+
+fn show_events_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
+    ui.label(
+        egui::RichText::new("Events")
+            .heading()
+            .color(colors::ACCENT),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Passes and shots from ball control. Click a row to jump the video to that moment.",
+        )
+        .color(colors::TEXT_SECONDARY)
+        .small(),
+    );
+    ui.add_space(8.0);
+
+    let snapshot = app.metrics.as_ref().map(|metrics| {
+        let coach = &metrics.coach_metrics;
+        let events = &metrics.events;
+        let team_lines: Vec<(String, egui::Color32)> = events
+            .by_team
+            .iter()
+            .map(|stats| {
+                (
+                    format!(
+                        "{}: {}/{} passes ({:.0}% complete) · {} shots",
+                        team_label(stats.team, coach),
+                        stats.passes.completed,
+                        stats.passes.attempted,
+                        stats.passes.completion_pct,
+                        stats.shots
+                    ),
+                    team_color(stats.team, coach),
+                )
+            })
+            .collect();
+        let player_lines: Vec<String> = events
+            .by_player
+            .iter()
+            .map(|player| {
+                let team = player
+                    .team
+                    .map(|team| team_label(team, coach))
+                    .unwrap_or_else(|| "Unassigned".to_string());
+                format!(
+                    "#{}  {}  ·  {}/{} passes ({:.0}%)  ·  {} shots",
+                    player.track_id,
+                    team,
+                    player.passes.completed,
+                    player.passes.attempted,
+                    player.passes.completion_pct,
+                    player.shots
+                )
+            })
+            .collect();
+        let mut rows: Vec<(f64, u64, String)> = Vec::new();
+        for pass in &events.passes {
+            rows.push((
+                pass.start_secs,
+                pass.start_frame,
+                format!(
+                    "{:.1}s   {} pass   #{} → #{}   {:.1}m",
+                    pass.start_secs,
+                    pass.outcome,
+                    pass.passer_id,
+                    pass.receiver_id,
+                    pass.distance_m
+                ),
+            ));
+        }
+        for shot in &events.shots {
+            let shooter = shot
+                .shooter_id
+                .map(|id| format!("#{id}"))
+                .unwrap_or_else(|| "unknown".to_string());
+            let goal = if shot.attacking_right {
+                "right goal"
+            } else {
+                "left goal"
+            };
+            rows.push((
+                shot.start_secs,
+                shot.start_frame,
+                format!(
+                    "{:.1}s   shot   {}   {:.0} m/s   {goal}",
+                    shot.start_secs, shooter, shot.speed_mps
+                ),
+            ));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        (
+            team_lines,
+            player_lines,
+            rows,
+            events.passes.is_empty() && events.shots.is_empty(),
+        )
+    });
+
+    let Some((team_lines, player_lines, rows, empty)) = snapshot else {
+        ui.label(
+            egui::RichText::new("Run analysis to build the pass and shot timeline.")
+                .color(colors::TEXT_SECONDARY),
+        );
+        return;
+    };
+
+    if empty {
+        ui.label(
+            egui::RichText::new("No passes or shots detected in this clip.")
+                .color(colors::TEXT_SECONDARY),
+        );
+        ui.label(
+            egui::RichText::new(
+                "A pass is the next touch after a player lets the ball go. A teammate completes it; an opponent intercepts it. A shot is a fast ball into the goal mouth.",
+            )
+            .color(colors::TEXT_SECONDARY)
+            .small(),
+        );
+        return;
+    }
+
+    ui.label(egui::RichText::new("Teams").strong());
+    for (line, color) in &team_lines {
+        ui.label(egui::RichText::new(line).color(*color));
+    }
+    ui.add_space(8.0);
+
+    if !player_lines.is_empty() {
+        ui.label(egui::RichText::new("Players").strong());
+        for line in &player_lines {
+            ui.label(line);
+        }
+        ui.add_space(8.0);
+    }
+
+    ui.label(egui::RichText::new("Timeline").strong());
+    for (secs, frame, line) in rows {
+        if ui.button(&line).clicked() {
+            app.seek_to_event(frame, secs);
+        }
+    }
 }
 
 fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
