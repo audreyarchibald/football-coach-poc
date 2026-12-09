@@ -73,6 +73,9 @@ pub fn compute_pressing(
             .iter()
             .filter(|track| track.class_name == "Player")
             .filter_map(|track| {
+                // Referees and goalkeepers are not in `team_assignments`, so they
+                // cannot be the carrier or a presser.
+                let team = team_assignments.get(&track.track_id).copied()?;
                 let pos = mapper.bbox_to_pitch(
                     track.bbox.x1,
                     track.bbox.y1,
@@ -83,19 +86,16 @@ pub fn compute_pressing(
                     return None;
                 }
                 let dist = pitch_distance(&ball_pos, &pos);
-                dist.is_finite().then_some((track.track_id, dist))
+                dist.is_finite().then_some((track.track_id, team, dist))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
+            .min_by(|a, b| a.2.total_cmp(&b.2));
 
-        let Some((carrier_id, carrier_dist)) = carrier else {
+        let Some((carrier_id, carrier_team, carrier_dist)) = carrier else {
             continue;
         };
         if carrier_dist > 4.0 {
             continue;
         }
-        let Some(carrier_team) = team_assignments.get(&carrier_id).copied() else {
-            continue;
-        };
 
         // Count opponents close enough to pressure the identified ball carrier.
         let mut pressing_count = 0u32;
@@ -103,7 +103,10 @@ pub fn compute_pressing(
             if track.class_name != "Player" || track.track_id == carrier_id {
                 continue;
             }
-            if team_assignments.get(&track.track_id).copied() == Some(carrier_team) {
+            let Some(other_team) = team_assignments.get(&track.track_id).copied() else {
+                continue;
+            };
+            if other_team == carrier_team {
                 continue;
             }
             let pos =

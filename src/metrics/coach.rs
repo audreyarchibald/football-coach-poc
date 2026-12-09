@@ -1,5 +1,8 @@
 use super::TimedPosition;
 use crate::detection::COCO_SPORTS_BALL;
+use crate::metrics::team_color::{
+    average_jersey_rgb, classify_jersey_samples, JerseyClass, JerseySample,
+};
 use crate::pitch_mapping::PitchMapper;
 use crate::pitch_mapping::{pitch_distance, PitchArea, Point2D, PITCH_LENGTH};
 use crate::tracker::TrackingResult;
@@ -21,6 +24,15 @@ impl std::fmt::Display for TeamId {
             TeamId::TeamB => write!(f, "Team B"),
         }
     }
+}
+
+/// Role of a tracked person after jersey-colour classification.
+/// Goalkeepers and referees are not given an outfield team.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackRole {
+    Team(TeamId),
+    Goalkeeper,
+    Referee,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +265,9 @@ pub fn team_display_rgb(team: TeamId, metrics: &CoachMetrics) -> Option<(u8, u8,
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoachMetrics {
     pub team_assignments: HashMap<u32, TeamId>,
+    /// Every classified track, including goalkeepers and referees.
+    /// `team_assignments` holds only the outfield `TrackRole::Team` entries.
+    pub track_roles: HashMap<u32, TrackRole>,
     pub team_shapes: HashMap<TeamId, TeamShapeMetrics>,
     pub frame_team_shapes: Vec<FrameTeamShape>,
     pub team_lines: HashMap<TeamId, TeamLineMetrics>,
@@ -272,7 +287,7 @@ pub fn compute_coach_metrics(
     dominant_areas: &HashMap<u32, PitchArea>,
 ) -> CoachMetrics {
     let color_signatures = collect_track_color_signatures(tracking, frames);
-    let team_assignments = assign_teams(player_positions, &color_signatures);
+    let (team_assignments, track_roles) = assign_teams(player_positions, &color_signatures);
     let team_shapes = compute_team_shapes(player_positions, &team_assignments);
     let frame_team_shapes =
         compute_frame_team_shapes(tracking, player_positions, &team_assignments);
@@ -296,6 +311,7 @@ pub fn compute_coach_metrics(
 
     CoachMetrics {
         team_assignments,
+        track_roles,
         team_shapes,
         frame_team_shapes,
         team_lines,
@@ -350,71 +366,46 @@ fn collect_track_color_signatures(
 fn assign_teams(
     player_positions: &HashMap<u32, Vec<TimedPosition>>,
     color_signatures: &HashMap<u32, Vec<ColorSignature>>,
-) -> HashMap<u32, TeamId> {
-    let mut color_features: Vec<(u32, f32, f32, f64)> = player_positions
-        .iter()
-        .filter_map(|(&track_id, positions)| {
-            let avg_x = positions.iter().map(|p| p.pitch_pos.x).sum::<f64>()
-                / positions.len().max(1) as f64;
-            let color = average_color_signature(color_signatures.get(&track_id)?);
-            Some((track_id, color.r - color.b, color.saturation, avg_x))
-        })
-        .collect();
-
-    if color_features.len() >= 4 {
-        color_features.sort_by(|a, b| {
-            let lhs = a.1 + a.2 * 0.45;
-            let rhs = b.1 + b.2 * 0.45;
-            lhs.total_cmp(&rhs)
-        });
-        return split_team_features(color_features);
-    }
-
-    let mut position_features: Vec<(u32, f32, f32, f64)> = player_positions
-        .iter()
-        .filter_map(|(&track_id, positions)| {
-            if positions.len() < 2 {
-                return None;
+) -> (HashMap<u32, TeamId>, HashMap<u32, TrackRole>) {
+    let mut samples = Vec::new();
+    for (&track_id, colors) in color_signatures {
+        let pitch_x = player_positions.get(&track_id).and_then(|positions| {
+            if positions.is_empty() {
+                None
+            } else {
+                let sum = positions
+                    .iter()
+                    .map(|position| position.pitch_pos.x)
+                    .sum::<f64>();
+                Some(sum / positions.len() as f64)
             }
-            let avg_x =
-                positions.iter().map(|p| p.pitch_pos.x).sum::<f64>() / positions.len() as f64;
-            let avg_y =
-                positions.iter().map(|p| p.pitch_pos.y).sum::<f64>() / positions.len() as f64;
-            Some((track_id, avg_x as f32, avg_y as f32, avg_x))
-        })
-        .collect();
-
-    if position_features.len() < 2 {
-        return HashMap::new();
+        });
+        for color in colors {
+            samples.push(JerseySample {
+                track_id,
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                pitch_x,
+            });
+        }
     }
 
-    position_features.sort_by(|a, b| {
-        let x_order = a.1.total_cmp(&b.1);
-        if x_order == std::cmp::Ordering::Equal {
-            a.2.total_cmp(&b.2)
-        } else {
-            x_order
-        }
-    });
-
-    split_team_features(position_features)
-}
-
-fn split_team_features(track_features: Vec<(u32, f32, f32, f64)>) -> HashMap<u32, TeamId> {
-    let split = track_features.len() / 2;
-    let mut assignments = HashMap::new();
-    for (idx, (track_id, _, _, avg_x)) in track_features.into_iter().enumerate() {
-        let mut team = if idx < split {
-            TeamId::TeamA
-        } else {
-            TeamId::TeamB
+    let mut team_assignments = HashMap::new();
+    let mut track_roles = HashMap::new();
+    for (track_id, class) in classify_jersey_samples(&samples) {
+        let role = match class {
+            JerseyClass::TeamA => TrackRole::Team(TeamId::TeamA),
+            JerseyClass::TeamB => TrackRole::Team(TeamId::TeamB),
+            JerseyClass::Goalkeeper => TrackRole::Goalkeeper,
+            JerseyClass::Referee => TrackRole::Referee,
         };
-        if avg_x > PITCH_LENGTH * 0.82 && idx < split / 2 {
-            team = TeamId::TeamB;
+        if let TrackRole::Team(team) = role {
+            team_assignments.insert(track_id, team);
         }
-        assignments.insert(track_id, team);
+        track_roles.insert(track_id, role);
     }
-    assignments
+    (team_assignments, track_roles)
 }
 
 fn compute_team_shapes(
@@ -1152,39 +1143,23 @@ fn extract_jersey_signature(
     let jersey_left = left + ((right - left) as f32 * 0.18) as i32;
     let jersey_right = right - ((right - left) as f32 * 0.18) as i32;
 
-    let mut sum_r = 0.0f32;
-    let mut sum_g = 0.0f32;
-    let mut sum_b = 0.0f32;
-    let mut sum_sat = 0.0f32;
-    let mut count = 0.0f32;
-
+    let mut pixels = Vec::new();
     for y in jersey_top.max(0)..jersey_bottom.min(height) {
         for x in jersey_left.max(0)..jersey_right.min(width) {
             let pixel = image.get_pixel(x as u32, y as u32).0;
-            let r = pixel[0] as f32 / 255.0;
-            let g = pixel[1] as f32 / 255.0;
-            let b = pixel[2] as f32 / 255.0;
-            let max = r.max(g.max(b));
-            let min = r.min(g.min(b));
-            let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
-
-            if g > r * 1.1 && g > b * 1.1 {
-                continue;
-            }
-
-            sum_r += r;
-            sum_g += g;
-            sum_b += b;
-            sum_sat += sat;
-            count += 1.0;
+            pixels.push((
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+            ));
         }
     }
 
-    (count > 12.0).then_some(ColorSignature {
-        r: sum_r / count,
-        g: sum_g / count,
-        b: sum_b / count,
-        saturation: sum_sat / count,
+    average_jersey_rgb(&pixels).map(|(r, g, b, saturation)| ColorSignature {
+        r,
+        g,
+        b,
+        saturation,
     })
 }
 
@@ -1288,5 +1263,78 @@ mod tests {
         let result = compute_line_metrics(TeamId::TeamA, &mut points);
 
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn assign_teams_uses_colour_clusters_not_a_half_split() {
+        let mut positions = HashMap::new();
+        let mut colors = HashMap::new();
+        {
+            let mut add = |id: u32, rgb: (f32, f32, f32), x: f64| {
+                positions.insert(
+                    id,
+                    vec![TimedPosition {
+                        timestamp_secs: 0.0,
+                        pitch_pos: Point2D { x, y: 34.0 },
+                        frame_index: 0,
+                    }],
+                );
+                let max = rgb.0.max(rgb.1).max(rgb.2);
+                let min = rgb.0.min(rgb.1).min(rgb.2);
+                let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
+                colors.insert(
+                    id,
+                    vec![ColorSignature {
+                        r: rgb.0,
+                        g: rgb.1,
+                        b: rgb.2,
+                        saturation,
+                    }],
+                );
+            };
+
+            // Five red shirts, one of them at 95m (past 82% of the pitch),
+            // two blue, one black referee at midfield, one yellow goalkeeper.
+            for (id, x) in [(1u32, 15.0), (2, 30.0), (3, 45.0), (4, 60.0), (5, 95.0)] {
+                add(id, (0.86, 0.07, 0.09), x);
+            }
+            add(10, (0.07, 0.16, 0.82), 40.0);
+            add(11, (0.08, 0.14, 0.78), 55.0);
+            add(12, (0.04, 0.04, 0.04), 52.0);
+            add(13, (0.95, 0.82, 0.08), 3.0);
+        }
+
+        let (teams, roles) = assign_teams(&positions, &colors);
+        let red = teams[&1];
+        for id in 1..=5 {
+            assert_eq!(teams.get(&id), Some(&red), "red track {id}");
+            assert_eq!(roles.get(&id), Some(&TrackRole::Team(red)));
+        }
+        assert_ne!(teams[&10], red);
+        assert_eq!(teams[&11], teams[&10]);
+        assert!(!teams.contains_key(&12));
+        assert_eq!(roles[&12], TrackRole::Referee);
+        assert!(!teams.contains_key(&13));
+        assert_eq!(roles[&13], TrackRole::Goalkeeper);
+    }
+
+    #[test]
+    fn jersey_signature_ignores_surrounding_grass() {
+        let mut image = RgbImage::from_pixel(40, 80, image::Rgb([50, 140, 35]));
+        for y in 18..36 {
+            for x in 12..28 {
+                image.put_pixel(x, y, image::Rgb([220, 25, 30]));
+            }
+        }
+
+        let sig = extract_jersey_signature(&image, 0.0, 0.0, 40.0, 80.0)
+            .expect("red torso pixels should produce a signature");
+        assert!(
+            sig.r > 0.6 && sig.r > sig.g && sig.r > sig.b,
+            "grass leaked into the jersey colour: r={} g={} b={}",
+            sig.r,
+            sig.g,
+            sig.b
+        );
     }
 }

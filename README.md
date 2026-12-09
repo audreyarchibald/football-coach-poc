@@ -19,6 +19,10 @@ A Rust-based desktop application for football (soccer) tactical analysis. Load a
 - **Local Media Library** — Store original videos and render trimmed `.mp4` clips into a local app library
 - **Live Watch** — Capture a display or window and run detection on it. macOS only; on Linux and Windows the controls stay disabled and explain why
 
+## Team colours
+
+Outfield players are grouped by torso colour, not by cutting the squad in half. Grass-green pixels are ignored and the remaining colour is averaged in a perceptual space (CIE Lab), then clustered. Each track keeps one label for the whole clip: a majority vote of its frames, so a few bad frames do not flip a player. The two teams do not have to be the same size. A shirt that matches neither kit stays out of both teams — a goalkeeper when that player spends the clip in a penalty area, otherwise a referee. Names and dot colours for the two teams still come from the jersey colour (Red, Blue, White, and so on).
+
 ## Prerequisites
 
 ### 1. Rust Toolchain
@@ -167,7 +171,7 @@ Video File
 
 ## Known Limitations (PoC)
 
-- **Heuristic team classification** — Jersey color clustering with position fallback; still not as reliable as roster-aware kit detection
+- **No roster** — Teams come from jersey colour only. A fully green shirt can be mistaken for the pitch, and there is no squad list to correct it
 - **Single camera** — Assumes a single broadcast-angle camera
 - **Manual homography** — Pitch corners must be set manually
 - **Simplified tracking** — Greedy matching, no Re-ID for occluded players
@@ -178,7 +182,7 @@ Video File
 ## Future Improvements
 
 - [ ] Automatic pitch line detection for homography
-- [ ] Jersey color clustering for team assignment
+- [x] Jersey color clustering for team assignment
 - [ ] Pass detection (direction + speed of ball between players)
 - [ ] Formation detection (convex hull / template matching)
 - [ ] Local LLM integration (Ollama) for natural language tactical summaries

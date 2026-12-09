@@ -6,6 +6,7 @@ pub mod match_analysis;
 pub mod movement;
 pub mod possession;
 pub mod pressing;
+pub mod team_color;
 
 use crate::pitch_mapping::{
     classify_pitch_area, PitchArea, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
