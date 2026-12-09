@@ -146,6 +146,7 @@ pub struct CoachApp {
 
     // Model
     pub model_path: Option<PathBuf>,
+    detector_config: crate::detection::config::DetectorConfig,
 
     // Analysis state
     pub analysis_state: AnalysisState,
@@ -195,11 +196,6 @@ pub struct CoachApp {
 }
 
 impl CoachApp {
-    fn default_model_path() -> Option<PathBuf> {
-        let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/yolov8n.onnx");
-        candidate.exists().then_some(candidate)
-    }
-
     pub fn current_frame(&self) -> Option<&VideoFrame> {
         self.frames.get(self.current_frame_idx)
     }
@@ -499,6 +495,11 @@ impl CoachApp {
             Vec::new()
         };
 
+        let (detector_config, config_dir) = crate::detection::config::startup_detector_config();
+        let model_path =
+            crate::detection::config::startup_model_path(&detector_config, config_dir.as_deref());
+        let conf_threshold = detector_config.conf_threshold;
+
         Self {
             video_path: None,
             video_info: None,
@@ -511,7 +512,8 @@ impl CoachApp {
             is_playing: false,
             last_frame_time: 0.0,
 
-            model_path: Self::default_model_path(),
+            model_path,
+            detector_config,
 
             analysis_state: AnalysisState::Idle,
             detections: Vec::new(),
@@ -539,7 +541,7 @@ impl CoachApp {
             msg_tx: tx,
             msg_rx: rx,
 
-            conf_threshold: 0.35,
+            conf_threshold,
 
             url_input: String::new(),
             use_browser_cookies_for_url_loader: false,
@@ -618,6 +620,7 @@ impl CoachApp {
         let tx = self.msg_tx.clone();
         let model_path = self.model_path.clone();
         let conf_threshold = self.conf_threshold;
+        let detector_config = self.detector_config.clone();
         let target = self
             .live_mode
             .sources
@@ -637,7 +640,9 @@ impl CoachApp {
             };
 
             let mut capture = ScreenCapture::new(target, 1280);
-            let mut detector = match YoloDetector::new(&model_path, conf_threshold, 0.45) {
+            let mut detect_config = detector_config.clone();
+            detect_config.conf_threshold = conf_threshold;
+            let mut detector = match YoloDetector::new(&model_path, &detect_config) {
                 Ok(detector) => detector,
                 Err(err) => {
                     tx.send(AnalysisMessage::Error(format!(
@@ -649,6 +654,7 @@ impl CoachApp {
                 }
             };
             let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(15, 1, 0.2);
+            tracker.set_score_thresholds(conf_threshold, detect_config.ball_conf_threshold);
             let mut latest_detections: Option<FrameDetections> = None;
             let mut frame_counter = 0u64;
             let mut last_frame_at = std::time::Instant::now();
@@ -1081,6 +1087,7 @@ impl CoachApp {
         let model_path = self.model_path.clone();
         let calibration = self.homography_calibration.clone();
         let conf_threshold = self.conf_threshold;
+        let detector_config = self.detector_config.clone();
         let fps = self.video_info.as_ref().map(|v| v.fps).unwrap_or(30.0);
         let use_trimmed_segments = self.use_trimmed_segments;
         let trim_suggestion = self.trim_suggestion_for_range(start_idx, end_idx);
@@ -1104,7 +1111,9 @@ impl CoachApp {
                 ))
                 .ok();
 
-                let mut detector = match YoloDetector::new(&model_path, conf_threshold, 0.45) {
+                let mut detect_config = detector_config.clone();
+                detect_config.conf_threshold = conf_threshold;
+                let mut detector = match YoloDetector::new(&model_path, &detect_config) {
                     Ok(d) => d,
                     Err(e) => {
                         tx.send(AnalysisMessage::Error(format!("Model load failed: {}", e)))
@@ -1237,6 +1246,7 @@ impl CoachApp {
                 tx.send(AnalysisMessage::StateUpdate(AnalysisState::RunningTracker))
                     .ok();
                 let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(18, 2, 0.25);
+                tracker.set_score_thresholds(conf_threshold, detect_config.ball_conf_threshold);
                 let tracking_result = tracker.track_all(&detections);
                 tx.send(AnalysisMessage::TrackingDone(tracking_result.clone()))
                     .ok();

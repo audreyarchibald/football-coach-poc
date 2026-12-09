@@ -69,9 +69,22 @@ The first build may download an ONNX Runtime package during `cargo build`. Infer
 
 ### 4. YOLO ONNX Model
 
-`models/yolov8n.onnx` is included (about 12.8 MB). A build from this repository selects that file automatically when it is present. Use **Load ONNX Model** only to point at a different file.
+`models/yolov8n.onnx` is included (about 12.8 MB). On startup the app looks for that file next to the executable (`models/yolov8n.onnx` or `yolov8n.onnx` beside the binary), then in this project folder. Use **Load ONNX Model** to point at a different file for this session.
 
-The loader expects a YOLOv8-style output tensor shaped `[1, 4 + classes, N]` (box plus class scores, no separate objectness). It keeps COCO class 0 (person) and class 32 (sports ball). Export another nano or small model with the same layout if you want to swap it:
+To swap in YOLOv11 or a football model without committing the weights, set `FOOTBALL_COACH_MODEL` to the `.onnx` file, or `FOOTBALL_COACH_CONFIG` to a JSON file. A relative `model_path` is resolved from the config file's directory:
+
+```json
+{
+  "model_path": "models/football.onnx",
+  "conf_threshold": 0.35,
+  "ball_conf_threshold": 0.15,
+  "classes": { "player": [0], "goalkeeper": [1], "referee": [2], "ball": [3] }
+}
+```
+
+Goalkeepers are tracked as players, so possession and pressing still include them. Referees are tracked on their own and left out of those stats. With no config, the loader keeps COCO class 0 (person, shown as Player) and class 32 (sports ball, shown as Ball).
+
+The loader expects a YOLOv8-style output tensor shaped `[1, 4 + classes, N]` (box plus class scores, no separate objectness). Frames are letterboxed into the square input, so 16:9 footage is not stretched. A player at the confidence threshold (default 0.35) can start a track. The ball uses the lower threshold (default 0.15) and keeps the same id across a gap of a few frames. Export another nano or small model with the same layout if you want to swap it:
 
 ```bash
 pip install ultralytics
@@ -194,6 +207,8 @@ football-coach-poc/
       decoder.rs
     detection/              # YOLOv8-style ONNX inference
       mod.rs
+      config.rs             # Model path, thresholds, class ids
+      letterbox.rs          # Square input without stretching 16:9
       yolo.rs
     tracker/                # Multi-object tracking
       mod.rs
@@ -270,8 +285,8 @@ Live Watch stops after tracking. It does not run pitch metrics.
 - **Heuristic teams.** With at least four tracks that have a jersey sample, players are ordered by colour and split in half, then named from that colour (Red, Blue, White, and similar). With fewer colour samples the split uses average pitch position. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
 - **One camera.** A single broadcast-style angle. The automatic homography treats the visible grass as one pitch.
 - **Calibration can be wrong.** It is filled in on load from the first frame, not typed in by hand. Tight shots, crowds, or a weak grass mask leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
-- **Tracking.** Greedy IoU matching and a simple velocity model. There is no re-identification, so ids swap or break through occlusion.
-- **Ball.** The nano model often misses the ball. Possession, pressing, and crosses all need a ball box on that frame.
+- **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
+- **Ball.** The nano model often misses the ball. A lower ball threshold and a straight-line fill cover a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box.
 - **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.
 - **Live Watch is macOS-only** and does not produce the match metrics. Other platforms still build and run clip analysis.
