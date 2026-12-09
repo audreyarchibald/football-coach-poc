@@ -1,7 +1,7 @@
 // metrics/pressing.rs — Simple pressing intensity analysis
 
 use crate::detection::COCO_SPORTS_BALL;
-use crate::metrics::coach::TeamId;
+use crate::metrics::coach::{eligible_outfield_player, TeamId, TrackRole};
 use crate::pitch_mapping::{pitch_distance, PitchMapper, Point2D, PITCH_LENGTH};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ pub fn compute_pressing(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
     team_assignments: &HashMap<u32, TeamId>,
+    track_roles: &HashMap<u32, TrackRole>,
 ) -> Vec<PressingEvent> {
     let mut events = Vec::new();
 
@@ -71,8 +72,14 @@ pub fn compute_pressing(
         let carrier = ft
             .tracks
             .iter()
-            .filter(|track| track.class_name == "Player")
+            .filter(|track| {
+                eligible_outfield_player(
+                    &track.class_name,
+                    track_roles.get(&track.track_id).copied(),
+                )
+            })
             .filter_map(|track| {
+                let team = team_assignments.get(&track.track_id).copied()?;
                 let pos = mapper.bbox_to_pitch(
                     track.bbox.x1,
                     track.bbox.y1,
@@ -83,27 +90,33 @@ pub fn compute_pressing(
                     return None;
                 }
                 let dist = pitch_distance(&ball_pos, &pos);
-                dist.is_finite().then_some((track.track_id, dist))
+                dist.is_finite().then_some((track.track_id, team, dist))
             })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
+            .min_by(|a, b| a.2.total_cmp(&b.2));
 
-        let Some((carrier_id, carrier_dist)) = carrier else {
+        let Some((carrier_id, carrier_team, carrier_dist)) = carrier else {
             continue;
         };
         if carrier_dist > 4.0 {
             continue;
         }
-        let Some(carrier_team) = team_assignments.get(&carrier_id).copied() else {
-            continue;
-        };
 
         // Count opponents close enough to pressure the identified ball carrier.
         let mut pressing_count = 0u32;
         for track in &ft.tracks {
-            if track.class_name != "Player" || track.track_id == carrier_id {
+            if track.track_id == carrier_id {
                 continue;
             }
-            if team_assignments.get(&track.track_id).copied() == Some(carrier_team) {
+            if !eligible_outfield_player(
+                &track.class_name,
+                track_roles.get(&track.track_id).copied(),
+            ) {
+                continue;
+            }
+            let Some(other_team) = team_assignments.get(&track.track_id).copied() else {
+                continue;
+            };
+            if other_team == carrier_team {
                 continue;
             }
             let pos =
@@ -134,4 +147,88 @@ pub fn compute_pressing(
 
     log::info!("Pressing: {} events detected", events.len());
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::{BBox, COCO_SPORTS_BALL};
+    use crate::metrics::coach::{TeamId, TrackRole};
+    use crate::pitch_mapping::{HomographyCalibration, PitchMapper, Point2D};
+    use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
+
+    fn identity_mapper() -> PitchMapper {
+        PitchMapper::from_calibration(HomographyCalibration::from_auto_detected(
+            [
+                Point2D { x: 0.0, y: 0.0 },
+                Point2D { x: 100.0, y: 0.0 },
+                Point2D { x: 100.0, y: 68.0 },
+                Point2D { x: 0.0, y: 68.0 },
+            ],
+            [
+                Point2D { x: 0.0, y: 0.0 },
+                Point2D { x: 100.0, y: 0.0 },
+                Point2D { x: 100.0, y: 68.0 },
+                Point2D { x: 0.0, y: 68.0 },
+            ],
+        ))
+        .unwrap()
+    }
+
+    fn tracked(track_id: u32, class_name: &str, x: f32, y: f32) -> TrackedObject {
+        TrackedObject {
+            track_id,
+            bbox: BBox {
+                x1: x - 0.4,
+                y1: y - 0.8,
+                x2: x + 0.4,
+                y2: y + 0.8,
+            },
+            confidence: 0.9,
+            class_id: if class_name == "Ball" {
+                COCO_SPORTS_BALL
+            } else {
+                0
+            },
+            class_name: class_name.to_string(),
+            age: 1,
+            time_since_update: 0,
+            velocity: (0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn pressing_ignores_detector_referees_and_colour_goalkeepers() {
+        let mapper = identity_mapper();
+        let tracking = TrackingResult {
+            frame_tracks: vec![FrameTracks {
+                frame_index: 0,
+                timestamp_secs: 1.0,
+                tracks: vec![
+                    tracked(99, "Ball", 20.0, 34.0),
+                    tracked(1, "Player", 20.3, 34.0),
+                    tracked(2, "Player", 24.0, 34.0),
+                    tracked(3, "Player", 26.0, 34.0),
+                    tracked(4, "Referee", 21.0, 34.0),
+                    tracked(5, "Player", 22.0, 34.0),
+                ],
+            }],
+            track_classes: HashMap::new(),
+            total_tracks: 6,
+        };
+        let mut teams = HashMap::new();
+        teams.insert(1, TeamId::TeamA);
+        teams.insert(2, TeamId::TeamB);
+        teams.insert(3, TeamId::TeamB);
+        let mut roles = HashMap::new();
+        roles.insert(1, TrackRole::Team(TeamId::TeamA));
+        roles.insert(2, TrackRole::Team(TeamId::TeamB));
+        roles.insert(3, TrackRole::Team(TeamId::TeamB));
+        roles.insert(5, TrackRole::Goalkeeper);
+
+        let events = compute_pressing(&tracking, &mapper, &teams, &roles);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pressing_players, 2);
+    }
 }

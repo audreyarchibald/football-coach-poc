@@ -4,7 +4,7 @@
 
 A Rust desktop application for football (soccer) tactical analysis. Load a short clip (or a YouTube URL), detect players and the ball, track them, map them onto a 2D pitch, and read coach-facing outputs: possession, heatmaps, pressing, movement, and a plain-text report.
 
-The app is a proof of concept. The description below matches the behaviour on `main` today.
+The app is a proof of concept. The description below matches what the app does now.
 
 ## Features (PoC)
 
@@ -14,7 +14,7 @@ The app is a proof of concept. The description below matches the behaviour on `m
 - **Tracking** — ByteTrack-style tracker: greedy IoU matching and a constant-velocity model, with persistent IDs.
 - **Pitch mapping** — On load, the first frame is used to estimate the pitch and fill a 4-point homography. You can replace that with clicked landmarks.
 - **Auto-trim** — Suggests play segments and, by default, drops frames that do not look like a tactical wide shot before detection.
-- **Teams** — Splits tracked players into two teams from jersey colour (average position if there are too few colour samples) and labels them by colour name, such as Red or Blue.
+- **Teams** — Groups outfield players by jersey colour and labels them by that colour, such as Red or Blue. A referee, or a goalkeeper in a different shirt, is left out of both teams.
 - **Match Plan** — Possession time and location, crosses, running, and a weakest-player list. This tab is selected when the app opens.
 - **4-View** — The same moment in four panes: full frame, ball zoom, weakest-player zoom, and a top-down pitch.
 - **Coach** — Team shape, line spacing, ball context, and structural alerts.
@@ -22,6 +22,10 @@ The app is a proof of concept. The description below matches the behaviour on `m
 - **Export** — JSON of tracks, metrics, and insights after analysis finishes.
 - **Local media library** — Copies an original into an app library, or renders the kept segments as a trimmed `.mp4`.
 - **Live Watch** — On macOS, capture a display or window and run detection and tracking on it. Linux and Windows builds leave the control disabled.
+
+## Team colours
+
+Outfield players are grouped by torso colour, not by cutting the squad in half. Grass-green pixels are ignored and the remaining colour is averaged in a perceptual space (CIE Lab), then clustered. Each track keeps one label for the whole clip: a majority vote of its frames, so a few bad frames do not flip a player. The two teams do not have to be the same size. A shirt that matches neither kit stays out of both teams — a goalkeeper when that player spends the clip in a penalty area, otherwise a referee. Names and dot colours for the two teams still come from the jersey colour (Red, Blue, White, and so on).
 
 ## Prerequisites
 
@@ -282,7 +286,7 @@ Live Watch stops after tracking. It does not run pitch metrics.
 ## Known limitations
 
 - **Frame cap and memory.** Loading a video decodes at most 3,000 frames and keeps every one as a full RGB image in memory. At 30 fps that is about 100 seconds. A longer file is cut off; the video line in Settings can still show the file’s full duration and frame rate, because those come from the container probe. A 1280×720 frame is about 2.7 MB, so 3,000 of them are on the order of 8 GB before detection starts. Analysis then copies the selected range again.
-- **Heuristic teams.** With at least four tracks that have a jersey sample, players are ordered by colour and split in half, then named from that colour (Red, Blue, White, and similar). With fewer colour samples the split uses average pitch position. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
+- **Teams from shirt colour.** Outfield players are clustered by torso colour in a perceptual space (CIE Lab) after grass-green pixels are dropped. Each track keeps one label for the clip, by a majority vote of its frames, so the two sides do not have to be the same size and a player far up the pitch is not flipped for position. A shirt that matches neither kit is a goalkeeper when that player stays in a penalty area, and a referee otherwise. The detector’s own Referee class is also left out of possession and pressing. A fully green shirt can be mistaken for the pitch. Two kits that resolve to the same name fall back to Team A / Team B, or Light/Dark plus the colour. This is not roster or number recognition.
 - **One camera.** A single broadcast-style angle. The automatic homography treats the visible grass as one pitch.
 - **Calibration can be wrong.** It is filled in on load from the first frame, not typed in by hand. Tight shots, crowds, or a weak grass mask leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
 - **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
@@ -295,7 +299,7 @@ Live Watch stops after tracking. It does not run pitch metrics.
 
 ## Future improvements
 
-Detection, team assignment, event detection, and pitch calibration are the parts most likely to change. The sections above describe what `main` does now; they are not a contract for the next change.
+Detection, team assignment, event detection, and pitch calibration are the parts most likely to change. The sections above describe what the app does now; they are not a contract for the next change.
 
 Beyond that, the PoC still has no audio, no multi-camera view, and no full-clip metrics on the live capture path. Those stay open. There is no fixed checklist of algorithms here, so this file does not claim a feature is unfinished when the code has already grown it.
 

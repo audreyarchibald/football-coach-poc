@@ -1,6 +1,6 @@
 // export/mod.rs — Export tracking data and reports
 
-use crate::metrics::coach::team_label;
+use crate::metrics::coach::{team_label, TrackRole};
 use crate::metrics::ClipMetrics;
 use crate::tactical_insights::TacticalInsight;
 use crate::tracker::TrackingResult;
@@ -149,6 +149,24 @@ pub fn generate_text_report(
                 color.saturation
             ));
         }
+    }
+
+    let keepers = metrics
+        .coach_metrics
+        .track_roles
+        .values()
+        .filter(|role| matches!(role, TrackRole::Goalkeeper))
+        .count();
+    let referees = metrics
+        .coach_metrics
+        .track_roles
+        .values()
+        .filter(|role| matches!(role, TrackRole::Referee))
+        .count();
+    if keepers + referees > 0 {
+        report.push_str(&format!(
+            "\nNot on either team: {keepers} goalkeeper(s), {referees} referee(s).\n"
+        ));
     }
 
     if !metrics.coach_metrics.team_lines.is_empty() {
