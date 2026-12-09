@@ -1,9 +1,10 @@
 // detection/yolo.rs — YOLOv8/v11 ONNX inference via ort crate
 
-use super::{football_class_name, is_football_relevant, BBox, Detection, FrameDetections};
+use super::config::{canonical_class, CanonicalClass, DetectorConfig, DEFAULT_INPUT_SIZE};
+use super::letterbox::{letterbox_image, map_box_from_model, Letterbox};
+use super::{Detection, FrameDetections};
 use crate::video_processor::VideoFrame;
 use anyhow::Result;
-use image::imageops::FilterType;
 use image::RgbImage;
 use log::{debug, info};
 use ndarray::{Array, ArrayView};
@@ -13,14 +14,12 @@ use std::path::Path;
 /// YOLO detector wrapper
 pub struct YoloDetector {
     session: Session,
-    input_size: u32, // typically 640
-    conf_threshold: f32,
-    iou_threshold: f32,
+    config: DetectorConfig,
 }
 
 impl YoloDetector {
-    /// Create a new YOLO detector from an ONNX model file
-    pub fn new(model_path: &Path, conf_threshold: f32, iou_threshold: f32) -> Result<Self> {
+    /// Create a new YOLO detector from an ONNX model file and a class/threshold config.
+    pub fn new(model_path: &Path, config: &DetectorConfig) -> Result<Self> {
         info!("Loading YOLO model from: {}", model_path.display());
 
         let session = Session::builder()
@@ -32,44 +31,40 @@ impl YoloDetector {
             .commit_from_file(model_path)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        // Determine input size from model metadata
-        let input_size = 640u32; // Standard YOLO input
+        let mut config = config.clone();
+        if config.input_size == 0 {
+            config.input_size = DEFAULT_INPUT_SIZE;
+        }
 
         info!(
             "YOLO model loaded successfully (input size: {}x{})",
-            input_size, input_size
+            config.input_size, config.input_size
         );
 
-        Ok(Self {
-            session,
-            input_size,
-            conf_threshold,
-            iou_threshold,
-        })
+        Ok(Self { session, config })
     }
 
-    /// Preprocess an RGB image for YOLO input
-    fn preprocess(&self, img: &RgbImage) -> Array<f32, ndarray::Ix4> {
-        let resized =
-            image::imageops::resize(img, self.input_size, self.input_size, FilterType::Triangle);
+    /// Letterbox an RGB image into the square YOLO input.
+    fn preprocess(&self, img: &RgbImage) -> (Array<f32, ndarray::Ix4>, Letterbox) {
+        let (canvas, letterbox) = letterbox_image(img, self.config.input_size);
+        let size = letterbox.input_size as usize;
+        let mut input = Array::zeros((1, 3, size, size));
 
-        let mut input = Array::zeros((1, 3, self.input_size as usize, self.input_size as usize));
-
-        for y in 0..self.input_size as usize {
-            for x in 0..self.input_size as usize {
-                let pixel = resized.get_pixel(x as u32, y as u32);
+        for y in 0..size {
+            for x in 0..size {
+                let pixel = canvas.get_pixel(x as u32, y as u32);
                 input[[0, 0, y, x]] = pixel[0] as f32 / 255.0;
                 input[[0, 1, y, x]] = pixel[1] as f32 / 255.0;
                 input[[0, 2, y, x]] = pixel[2] as f32 / 255.0;
             }
         }
 
-        input
+        (input, letterbox)
     }
 
     /// Run detection on a single frame
     pub fn detect_frame(&mut self, frame: &VideoFrame) -> Result<FrameDetections> {
-        let input_tensor = self.preprocess(&frame.image);
+        let (input_tensor, letterbox) = self.preprocess(&frame.image);
 
         let input_value =
             ort::value::Value::from_array(input_tensor).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -95,10 +90,12 @@ impl YoloDetector {
         drop(outputs);
 
         let output_view = output_array.view();
-        let detections = self.postprocess(
+        let detections = decode_predictions(
             &output_view,
             frame.image.width() as f32,
             frame.image.height() as f32,
+            &letterbox,
+            &self.config,
         );
 
         Ok(FrameDetections {
@@ -106,126 +103,6 @@ impl YoloDetector {
             timestamp_secs: frame.timestamp_secs,
             detections,
         })
-    }
-
-    /// Post-process YOLO output: extract boxes, apply NMS
-    fn postprocess(
-        &self,
-        output: &ArrayView<f32, ndarray::IxDyn>,
-        orig_width: f32,
-        orig_height: f32,
-    ) -> Vec<Detection> {
-        let mut raw_detections: Vec<Detection> = Vec::new();
-
-        // YOLOv8 output: [1, 84, N] where N=8400 for 640x640
-        // 84 = 4 (box) + 80 (class scores)
-        let shape = output.shape();
-        let (num_features, num_predictions) = if shape.len() == 3 {
-            (shape[1], shape[2])
-        } else {
-            return raw_detections;
-        };
-
-        let scale_x = orig_width / self.input_size as f32;
-        let scale_y = orig_height / self.input_size as f32;
-
-        for i in 0..num_predictions {
-            // Extract box coordinates (cx, cy, w, h)
-            let cx = output[[0, 0, i]];
-            let cy = output[[0, 1, i]];
-            let w = output[[0, 2, i]];
-            let h = output[[0, 3, i]];
-
-            // Find best class
-            let mut best_class = 0u32;
-            let mut best_score = 0.0f32;
-
-            for c in 4..num_features {
-                let score = output[[0, c, i]];
-                if score > best_score {
-                    best_score = score;
-                    best_class = (c - 4) as u32;
-                }
-            }
-
-            if best_score < self.conf_threshold {
-                continue;
-            }
-
-            // Only keep football-relevant detections
-            if !is_football_relevant(best_class) {
-                continue;
-            }
-
-            if !cx.is_finite() || !cy.is_finite() || !w.is_finite() || !h.is_finite() {
-                continue;
-            }
-
-            // Convert from center format to corner format and scale
-            let x1 = (cx - w / 2.0) * scale_x;
-            let y1 = (cy - h / 2.0) * scale_y;
-            let x2 = (cx + w / 2.0) * scale_x;
-            let y2 = (cy + h / 2.0) * scale_y;
-
-            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
-                continue;
-            }
-
-            let bbox = BBox {
-                x1: x1.max(0.0),
-                y1: y1.max(0.0),
-                x2: x2.min(orig_width),
-                y2: y2.min(orig_height),
-            };
-            if !bbox.is_finite() {
-                continue;
-            }
-
-            raw_detections.push(Detection {
-                bbox,
-                confidence: best_score,
-                class_id: best_class,
-                class_name: football_class_name(best_class).to_string(),
-            });
-        }
-
-        // Apply NMS
-        self.nms(&mut raw_detections);
-
-        debug!("Post-NMS: {} detections", raw_detections.len());
-        raw_detections
-    }
-
-    /// Greedy Non-Maximum Suppression
-    fn nms(&self, detections: &mut Vec<Detection>) {
-        detections
-            .retain(|detection| detection.confidence.is_finite() && detection.bbox.is_finite());
-        detections.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-
-        let mut keep = vec![true; detections.len()];
-
-        for i in 0..detections.len() {
-            if !keep[i] {
-                continue;
-            }
-            for j in (i + 1)..detections.len() {
-                if !keep[j] {
-                    continue;
-                }
-                if detections[i].class_id == detections[j].class_id
-                    && detections[i].bbox.iou(&detections[j].bbox) > self.iou_threshold
-                {
-                    keep[j] = false;
-                }
-            }
-        }
-
-        let mut idx = 0;
-        detections.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
     }
 
     /// Run detection on multiple frames (batch processing)
@@ -256,5 +133,153 @@ impl YoloDetector {
 
         info!("Detection complete: {} frames processed", results.len());
         Ok(results)
+    }
+}
+
+/// Post-process YOLO output: extract boxes, apply class thresholds, NMS.
+fn decode_predictions(
+    output: &ArrayView<f32, ndarray::IxDyn>,
+    orig_width: f32,
+    orig_height: f32,
+    letterbox: &Letterbox,
+    config: &DetectorConfig,
+) -> Vec<Detection> {
+    let mut raw_detections: Vec<Detection> = Vec::new();
+
+    // YOLOv8 output: [1, 4 + num_classes, N]
+    let shape = output.shape();
+    let (num_features, num_predictions) = if shape.len() == 3 {
+        (shape[1], shape[2])
+    } else {
+        return raw_detections;
+    };
+
+    for i in 0..num_predictions {
+        let cx = output[[0, 0, i]];
+        let cy = output[[0, 1, i]];
+        let w = output[[0, 2, i]];
+        let h = output[[0, 3, i]];
+
+        let mut best_class = 0u32;
+        let mut best_score = 0.0f32;
+        for c in 4..num_features {
+            let score = output[[0, c, i]];
+            if score > best_score {
+                best_score = score;
+                best_class = (c - 4) as u32;
+            }
+        }
+
+        let Some(kind) = canonical_class(best_class, &config.classes) else {
+            continue;
+        };
+        let threshold = match kind {
+            CanonicalClass::Ball => config.ball_conf_threshold,
+            CanonicalClass::Player | CanonicalClass::Referee => config.conf_threshold,
+        };
+        if !best_score.is_finite() || best_score < threshold {
+            continue;
+        }
+
+        let Some(bbox) = map_box_from_model(cx, cy, w, h, letterbox, orig_width, orig_height)
+        else {
+            continue;
+        };
+
+        raw_detections.push(Detection {
+            bbox,
+            confidence: best_score,
+            class_id: kind.id(),
+            class_name: kind.name().to_string(),
+        });
+    }
+
+    nms(&mut raw_detections, config.iou_threshold);
+    debug!("Post-NMS: {} detections", raw_detections.len());
+    raw_detections
+}
+
+/// Greedy Non-Maximum Suppression
+fn nms(detections: &mut Vec<Detection>, iou_threshold: f32) {
+    detections.retain(|detection| detection.confidence.is_finite() && detection.bbox.is_finite());
+    detections.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+
+    let mut keep = vec![true; detections.len()];
+    for i in 0..detections.len() {
+        if !keep[i] {
+            continue;
+        }
+        for j in (i + 1)..detections.len() {
+            if !keep[j] {
+                continue;
+            }
+            if detections[i].class_id == detections[j].class_id
+                && detections[i].bbox.iou(&detections[j].bbox) > iou_threshold
+            {
+                keep[j] = false;
+            }
+        }
+    }
+
+    let mut idx = 0;
+    detections.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::config::ClassSpec;
+    use crate::detection::letterbox::letterbox_params;
+    use crate::detection::COCO_SPORTS_BALL;
+    use ndarray::Array3;
+
+    #[test]
+    fn decode_maps_a_letterboxed_ball_and_drops_a_weak_player() {
+        let config = DetectorConfig {
+            classes: ClassSpec {
+                player: vec![0],
+                goalkeeper: vec![],
+                referee: vec![],
+                ball: vec![1],
+            },
+            ..DetectorConfig::default()
+        };
+        let letterbox = letterbox_params(1280, 720, 640);
+        // Two predictions, 2 classes: box (cx, cy, w, h) then class scores.
+        let mut output = Array3::<f32>::zeros((1, 6, 2));
+        // Ball near the top of the real image (just under the gray bar at y=140).
+        output[[0, 0, 0]] = 100.0;
+        output[[0, 1, 0]] = 150.0;
+        output[[0, 2, 0]] = 20.0;
+        output[[0, 3, 0]] = 20.0;
+        output[[0, 4, 0]] = 0.10;
+        output[[0, 5, 0]] = 0.22;
+        // Player below the player threshold. Stretching would also move the ball's y.
+        output[[0, 0, 1]] = 200.0;
+        output[[0, 1, 1]] = 300.0;
+        output[[0, 2, 1]] = 40.0;
+        output[[0, 3, 1]] = 80.0;
+        output[[0, 4, 1]] = 0.20;
+        output[[0, 5, 1]] = 0.05;
+
+        let view = output.view().into_dyn();
+        let dets = decode_predictions(&view, 1280.0, 720.0, &letterbox, &config);
+        assert_eq!(dets.len(), 1, "only the ball clears its threshold");
+        assert_eq!(dets[0].class_id, COCO_SPORTS_BALL);
+        assert_eq!(dets[0].class_name, "Ball");
+        let (cx, cy) = dets[0].bbox.center();
+        // scale 0.5, pad_top 140. A squash to 640x640 would put cy near 169, not 20.
+        assert!(
+            (cx - 200.0).abs() < 1e-3,
+            "cx={cx} (letterbox scale, not a horizontal squash)"
+        );
+        assert!(
+            (cy - 20.0).abs() < 1e-3,
+            "cy={cy} (padding removed; stretching would land near 169)"
+        );
     }
 }

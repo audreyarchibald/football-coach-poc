@@ -6,6 +6,7 @@ pub mod match_analysis;
 pub mod movement;
 pub mod possession;
 pub mod pressing;
+pub mod team_color;
 
 use crate::pitch_mapping::{
     classify_pitch_area, PitchArea, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
@@ -60,18 +61,25 @@ pub fn compute_all_metrics(
 
     let player_positions = extract_player_positions(tracking, mapper);
     let mut player_metrics = movement::compute_movement_metrics(&player_positions, fps);
-    let ball_possessions = possession::compute_possession(tracking, mapper);
+    let heatmap_data = heatmap::compute_heatmap(&player_positions);
+    let (player_area_occupancy, dominant_areas) = compute_area_occupancy(&player_positions);
+    let coach_metrics =
+        coach::compute_coach_metrics(tracking, mapper, frames, &player_positions, &dominant_areas);
+    // Team roles have to exist first: possession and pressing both skip
+    // detector referees and colour-classified goalkeepers or referees.
+    let ball_possessions =
+        possession::compute_possession(tracking, mapper, &coach_metrics.track_roles);
     for event in &ball_possessions {
         if let Some(player) = player_metrics.get_mut(&event.player_track_id) {
             player.touches += 1;
         }
     }
-    let heatmap_data = heatmap::compute_heatmap(&player_positions);
-    let (player_area_occupancy, dominant_areas) = compute_area_occupancy(&player_positions);
-    let coach_metrics =
-        coach::compute_coach_metrics(tracking, mapper, frames, &player_positions, &dominant_areas);
-    let pressing_events =
-        pressing::compute_pressing(tracking, mapper, &coach_metrics.team_assignments);
+    let pressing_events = pressing::compute_pressing(
+        tracking,
+        mapper,
+        &coach_metrics.team_assignments,
+        &coach_metrics.track_roles,
+    );
     let match_analysis = match_analysis::compute_match_analysis(
         tracking,
         mapper,
