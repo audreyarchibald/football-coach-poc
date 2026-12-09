@@ -1,5 +1,7 @@
 // detection/mod.rs — YOLO object detection via ONNX Runtime
 
+pub mod config;
+pub mod letterbox;
 pub mod yolo;
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +74,7 @@ pub struct FrameDetections {
 pub const COCO_PERSON: u32 = 0;
 pub const COCO_SPORTS_BALL: u32 = 32;
 
-/// Check if a detection is football-relevant
+/// Check if a detection is football-relevant (COCO person or ball).
 pub fn is_football_relevant(class_id: u32) -> bool {
     matches!(class_id, COCO_PERSON | COCO_SPORTS_BALL)
 }
@@ -82,6 +84,7 @@ pub fn football_class_name(class_id: u32) -> &'static str {
     match class_id {
         COCO_PERSON => "Player",
         COCO_SPORTS_BALL => "Ball",
+        config::CLASS_REFEREE => "Referee",
         _ => "Unknown",
     }
 }

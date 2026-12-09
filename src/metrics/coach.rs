@@ -35,6 +35,16 @@ pub enum TrackRole {
     Referee,
 }
 
+/// Whether this track can carry the ball or press for a team.
+///
+/// A detector-labelled referee has class name `"Referee"` and is out.
+/// Colour clustering leaves a different kit as [`TrackRole::Goalkeeper`] or
+/// [`TrackRole::Referee`] and those are out too. Anyone else named `"Player"`
+/// can take part; a missing colour label does not drop them.
+pub fn eligible_outfield_player(class_name: &str, role: Option<TrackRole>) -> bool {
+    class_name == "Player" && !matches!(role, Some(TrackRole::Goalkeeper | TrackRole::Referee))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PhaseLabel {
     BuildUp,
