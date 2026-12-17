@@ -10,14 +10,11 @@ use crate::detection::{FrameDetections, COCO_PERSON, COCO_SPORTS_BALL};
 use crate::library::{LibraryItem, MediaLibrary};
 use crate::live_capture::{CaptureSource, CaptureTarget, ScreenCapture};
 use crate::metrics::ClipMetrics;
+use crate::pipeline::PipelineEvent;
 use crate::pitch_awareness::{
-    auto_calibrate_frames, build_detection_sampling_plan, detect_relevant_segments,
-    expand_sampled_frame_indices, filter_pitch_frames, infer_scene_awareness,
-    is_tactical_wide_shot, prefer_manual_calibration, PitchTrimSuggestion, SceneAwareness,
+    auto_calibrate_frames, detect_relevant_segments, PitchTrimSuggestion, SceneAwareness,
 };
-use crate::pitch_mapping::{
-    CalibrationMode, HomographyCalibration, PitchMapper, PitchReferencePoint,
-};
+use crate::pitch_mapping::{HomographyCalibration, PitchMapper, PitchReferencePoint};
 use crate::tactical_insights::TacticalInsight;
 use crate::tracker::{FrameTracks, TrackingResult};
 use crate::video_processor::{VideoFrame, VideoInfo};
@@ -223,6 +220,39 @@ fn detector_ready(detector: &YoloDetector, model_path: &std::path::Path) -> Anal
             detector.note()
         ),
     }
+}
+
+fn send_pipeline_event(tx: &Sender<AnalysisMessage>, event: PipelineEvent) {
+    let message = match event {
+        PipelineEvent::DetectionProgress(progress) => {
+            AnalysisMessage::StateUpdate(AnalysisState::RunningDetection { progress })
+        }
+        PipelineEvent::DetectorReady {
+            input_size,
+            conf_threshold,
+            ball_conf_threshold,
+            summary,
+        } => AnalysisMessage::DetectorReady {
+            input_size,
+            conf_threshold,
+            ball_conf_threshold,
+            summary,
+        },
+        PipelineEvent::Scene(scene) => AnalysisMessage::SceneAwarenessReady(scene),
+        PipelineEvent::Detections(detections) => AnalysisMessage::DetectionsDone(detections),
+        PipelineEvent::Tracker => AnalysisMessage::StateUpdate(AnalysisState::RunningTracker),
+        PipelineEvent::Tracking(tracking) => AnalysisMessage::TrackingDone(tracking),
+        PipelineEvent::Mapper(mapper) => AnalysisMessage::MapperReady(mapper),
+        PipelineEvent::ComputingMetrics => {
+            AnalysisMessage::StateUpdate(AnalysisState::ComputingMetrics)
+        }
+        PipelineEvent::Metrics(metrics) => AnalysisMessage::MetricsDone(metrics),
+        PipelineEvent::GeneratingInsights => {
+            AnalysisMessage::StateUpdate(AnalysisState::GeneratingInsights)
+        }
+        PipelineEvent::Insights(insights) => AnalysisMessage::InsightsDone(insights),
+    };
+    tx.send(message).ok();
 }
 
 impl CoachApp {
@@ -1257,215 +1287,28 @@ impl CoachApp {
 
         std::thread::spawn(move || {
             let analysis_result = panic::catch_unwind(AssertUnwindSafe(|| {
-                // Step 1: Load YOLO model
-                let model_path = match model_path {
-                    Some(p) => p,
-                    None => {
-                        tx.send(AnalysisMessage::Error(
-                            "No ONNX model selected. Please load a YOLOv8 .onnx file.".into(),
-                        ))
-                        .ok();
-                        return;
-                    }
+                let Some(model_path) = model_path else {
+                    tx.send(AnalysisMessage::Error(
+                        "No ONNX model selected. Please load a YOLOv8 .onnx file.".into(),
+                    ))
+                    .ok();
+                    return;
                 };
-
-                tx.send(AnalysisMessage::StateUpdate(
-                    AnalysisState::RunningDetection { progress: 0.0 },
-                ))
-                .ok();
-
-                let mut detect_config = detector_config.clone();
+                let mut detect_config = detector_config;
                 detect_config.conf_threshold = conf_threshold;
                 detect_config.ball_conf_threshold = ball_conf_threshold;
-                let mut detector = match YoloDetector::new(&model_path, &detect_config) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tx.send(AnalysisMessage::Error(format!("Model load failed: {}", e)))
-                            .ok();
-                        return;
-                    }
-                };
-                tx.send(detector_ready(&detector, &model_path)).ok();
-
-                let scene = infer_scene_awareness(&frames[0]);
-                let pretrim_frames = if use_trimmed_segments {
-                    if let Some(trim) = trim_suggestion {
-                        let enabled_segments: Vec<_> = trim
-                            .segments
-                            .into_iter()
-                            .filter(|segment| segment.enabled)
-                            .collect();
-                        if !enabled_segments.is_empty() {
-                            let mut kept = Vec::new();
-                            for segment in enabled_segments {
-                                kept.extend_from_slice(
-                                    &frames[segment.start_idx..=segment.end_idx],
-                                );
-                            }
-                            kept
-                        } else if let Some(scene) = scene.as_ref() {
-                            tx.send(AnalysisMessage::SceneAwarenessReady(scene.clone()))
-                                .ok();
-                            filter_pitch_frames(&frames, scene, 0.42)
-                        } else {
-                            frames.clone()
-                        }
-                    } else if let Some(scene) = scene.as_ref() {
-                        tx.send(AnalysisMessage::SceneAwarenessReady(scene.clone()))
-                            .ok();
-                        filter_pitch_frames(&frames, scene, 0.42)
-                    } else {
-                        frames.clone()
-                    }
-                } else {
-                    frames.clone()
-                };
-
-                if pretrim_frames.is_empty() {
-                    tx.send(AnalysisMessage::Error(
-                        "No pitch-visible frames detected in the selected range.".into(),
-                    ))
-                    .ok();
-                    return;
-                }
-
-                let sampled_frames = build_detection_sampling_plan(&pretrim_frames, 6);
-                let sampled_detections = match detector.detect_frames(&sampled_frames, |progress| {
-                    tx.send(AnalysisMessage::StateUpdate(
-                        AnalysisState::RunningDetection {
-                            progress: progress * 0.35,
-                        },
-                    ))
-                    .ok();
-                }) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tx.send(AnalysisMessage::Error(format!("Detection failed: {}", e)))
-                            .ok();
-                        return;
-                    }
-                };
-
-                let sampled_keep_indices: Vec<usize> = sampled_frames
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, frame)| {
-                        let scene = infer_scene_awareness(frame);
-                        let keep = is_tactical_wide_shot(
-                            frame,
-                            scene.as_ref(),
-                            sampled_detections.get(i),
-                            0.52,
-                        );
-                        keep.then_some(i * 6)
-                    })
-                    .collect();
-
-                let expanded_indices =
-                    expand_sampled_frame_indices(&sampled_keep_indices, pretrim_frames.len(), 3);
-                let analysis_frames: Vec<_> = if expanded_indices.is_empty() {
-                    pretrim_frames
-                        .iter()
-                        .filter(|frame| {
-                            let scene = infer_scene_awareness(frame);
-                            scene.as_ref().map(|scene| scene.confidence).unwrap_or(0.0) >= 0.55
-                        })
-                        .cloned()
-                        .collect()
-                } else {
-                    expanded_indices
-                        .into_iter()
-                        .filter_map(|idx| pretrim_frames.get(idx).cloned())
-                        .collect()
-                };
-
-                if analysis_frames.is_empty() {
-                    tx.send(AnalysisMessage::Error(
-                        "Trim kept no tactical wide shots. Widen the trim or disable auto-trim."
-                            .into(),
-                    ))
-                    .ok();
-                    return;
-                }
-
-                // Step 2: Run detection on all frames
-                let detections = match detector.detect_frames(&analysis_frames, |progress| {
-                    tx.send(AnalysisMessage::StateUpdate(
-                        AnalysisState::RunningDetection {
-                            progress: 0.35 + progress * 0.65,
-                        },
-                    ))
-                    .ok();
-                }) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tx.send(AnalysisMessage::Error(format!("Detection failed: {}", e)))
-                            .ok();
-                        return;
-                    }
-                };
-                tx.send(AnalysisMessage::DetectionsDone(detections.clone()))
-                    .ok();
-
-                // Step 3: Run tracker
-                tx.send(AnalysisMessage::StateUpdate(AnalysisState::RunningTracker))
-                    .ok();
-                let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(18, 2, 0.25);
-                tracker.set_score_thresholds(
-                    detector.config().conf_threshold,
-                    detector.config().ball_conf_threshold,
-                );
-                let tracking_result = tracker.track_all(&detections);
-                tx.send(AnalysisMessage::TrackingDone(tracking_result.clone()))
-                    .ok();
-
-                // Step 4: Compute metrics
-                tx.send(AnalysisMessage::StateUpdate(
-                    AnalysisState::ComputingMetrics,
-                ))
-                .ok();
-
-                let effective_calibration =
-                    if calibration.mode == CalibrationMode::Manual && calibration.is_ready() {
-                        calibration
-                    } else if calibration.is_ready() {
-                        calibration
-                    } else {
-                        let automatic = auto_calibrate_frames(&frames)
-                            .map(|auto| auto.calibration)
-                            .unwrap_or_default();
-                        prefer_manual_calibration(&calibration, automatic)
-                    };
-
-                let mapper = match PitchMapper::from_calibration(effective_calibration) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tx.send(AnalysisMessage::Error(format!(
-                            "Pitch calibration failed: {}. Adjust the selected landmarks.",
-                            e
-                        )))
-                        .ok();
-                        return;
-                    }
-                };
-
-                tx.send(AnalysisMessage::MapperReady(mapper.clone())).ok();
-
-                let metrics = crate::metrics::compute_all_metrics(
-                    &tracking_result,
-                    &mapper,
+                if let Err(error) = crate::pipeline::analyse_loaded_frames(
+                    &frames,
                     fps,
-                    &analysis_frames,
-                );
-                tx.send(AnalysisMessage::MetricsDone(metrics.clone())).ok();
-
-                // Step 5: Generate insights
-                tx.send(AnalysisMessage::StateUpdate(
-                    AnalysisState::GeneratingInsights,
-                ))
-                .ok();
-                let insights = crate::tactical_insights::generate_insights(&metrics);
-                tx.send(AnalysisMessage::InsightsDone(insights)).ok();
+                    &model_path,
+                    detect_config,
+                    calibration,
+                    use_trimmed_segments,
+                    trim_suggestion,
+                    |event| send_pipeline_event(&tx, event),
+                ) {
+                    tx.send(AnalysisMessage::Error(error)).ok();
+                }
             }));
 
             if let Err(panic_payload) = analysis_result {

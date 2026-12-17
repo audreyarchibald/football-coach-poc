@@ -536,84 +536,29 @@ fn show_events_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
 
     let snapshot = app.metrics.as_ref().map(|metrics| {
         let coach = &metrics.coach_metrics;
-        let events = &metrics.events;
-        let team_lines: Vec<(String, egui::Color32)> = events
-            .by_team
-            .iter()
-            .map(|stats| {
-                (
-                    format!(
-                        "{}: {}/{} passes ({:.0}% complete) · {} shots",
-                        team_label(stats.team, coach),
-                        stats.passes.completed,
-                        stats.passes.attempted,
-                        stats.passes.completion_pct,
-                        stats.shots
-                    ),
-                    team_color(stats.team, coach),
-                )
+        let text = crate::metrics::events::events_tab_text(&metrics.events, |team| {
+            team_label(team, coach)
+        });
+        let team_lines: Vec<(String, egui::Color32)> = text
+            .team_lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let color = metrics
+                    .events
+                    .by_team
+                    .get(index)
+                    .map(|stats| team_color(stats.team, coach))
+                    .unwrap_or(colors::TEXT_PRIMARY);
+                (line, color)
             })
             .collect();
-        let player_lines: Vec<String> = events
-            .by_player
-            .iter()
-            .map(|player| {
-                let team = player
-                    .team
-                    .map(|team| team_label(team, coach))
-                    .unwrap_or_else(|| "Unassigned".to_string());
-                format!(
-                    "#{}  {}  ·  {}/{} passes ({:.0}%)  ·  {} shots",
-                    player.track_id,
-                    team,
-                    player.passes.completed,
-                    player.passes.attempted,
-                    player.passes.completion_pct,
-                    player.shots
-                )
-            })
+        let rows: Vec<(f64, u64, String)> = text
+            .timeline
+            .into_iter()
+            .map(|row| (row.secs, row.frame, row.line))
             .collect();
-        let mut rows: Vec<(f64, u64, String)> = Vec::new();
-        for pass in &events.passes {
-            rows.push((
-                pass.start_secs,
-                pass.start_frame,
-                format!(
-                    "{:.1}s   {} pass   #{} → #{}   {:.1}m",
-                    pass.start_secs,
-                    pass.outcome,
-                    pass.passer_id,
-                    pass.receiver_id,
-                    pass.distance_m
-                ),
-            ));
-        }
-        for shot in &events.shots {
-            let shooter = shot
-                .shooter_id
-                .map(|id| format!("#{id}"))
-                .unwrap_or_else(|| "unknown".to_string());
-            let goal = if shot.attacking_right {
-                "right goal"
-            } else {
-                "left goal"
-            };
-            rows.push((
-                shot.start_secs,
-                shot.start_frame,
-                format!(
-                    "{:.1}s   shot   {}   {:.0} m/s   {goal}",
-                    shot.start_secs, shooter, shot.speed_mps
-                ),
-            ));
-        }
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        (
-            team_lines,
-            player_lines,
-            rows,
-            events.passes.is_empty() && events.shots.is_empty(),
-        )
+        (team_lines, text.player_lines, rows, text.empty)
     });
 
     let Some((team_lines, player_lines, rows, empty)) = snapshot else {

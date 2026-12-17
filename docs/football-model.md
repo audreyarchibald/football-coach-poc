@@ -51,6 +51,15 @@ cargo run --release -- --count --video clip.mp4 --frames 40 --profile football
 cargo run --release -- --count --video clip.mp4 --frames 40 --profile coco
 ```
 
+Run the full coach analysis (tracking, pitch fit, possession, pressing, passes and shots) without opening the window. The JSON file is the same payload as **Export JSON**. Auto-trim stays on, matching the button. `--no-trim` keeps every decoded frame. The loader still stops at 3,000 frames.
+
+```bash
+cargo run --release -- --analyze --video clip.mp4 --output report.json --profile football
+cargo run --release -- --analyze --video clip.mp4 --output report.json --profile coco --annotate frames/
+```
+
+`--annotate` writes a few frames with detection boxes, plus pass and shot moments with a top-down pitch. The Events tab text is printed. The window is not opened, and nothing is clicked.
+
 ## Train instead of downloading
 
 ```bash
@@ -88,4 +97,4 @@ That is the app's default for each profile, not a same-threshold ablation. The c
 
 ## Limits
 
-The football model is still a single-camera detector. It misses some balls, especially motion blur and tight crops, and it sometimes calls a goalkeeper a player. Those players fall back to jersey colour. A lower ball threshold also lets in a few false balls; the tracker only keeps one ball id across a short gap. 1280 on CPU is much slower than the COCO nano model at 640. The output tensor has to be the raw YOLOv8 layout `[1, 4 + classes, N]` (or the swapped `[1, N, 4 + classes]`). Export with the default NMS left off.
+The football model is still a single-camera detector. It misses some balls, especially motion blur and tight crops, and it sometimes calls a goalkeeper a player. Those players fall back to jersey colour. A lower ball threshold also lets in a few false balls; the tracker keeps one ball id across a short gap and does not leave a predicted ball in the output after that fill. 1280 on CPU is much slower than the COCO nano model at 640. The output tensor has to be the raw YOLOv8 layout `[1, 4 + classes, N]` (or the swapped `[1, N, 4 + classes]`). Export with the default NMS left off.
