@@ -72,9 +72,13 @@ pub fn generate_text_report(
         metrics.player_metrics.len()
     ));
     report.push_str(&format!(
-        "Generated: {}\n\n",
+        "Generated: {}\n",
         chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
     ));
+    if metrics.measurements_are_approximate {
+        report.push_str(&format!("\n{}\n", metrics.measurement_note));
+    }
+    report.push('\n');
 
     report.push_str("── KEY INSIGHTS ──────────────────────────────\n\n");
 
@@ -104,8 +108,27 @@ pub fn generate_text_report(
 
     for p in &players {
         report.push_str(&format!(
-            "  #{:<4}| {:<9.1}m| {:<10.1} | {:<10.1} | {}\n",
-            p.track_id, p.total_distance_m, p.avg_speed_kmh, p.max_speed_kmh, p.touches
+            "  #{:<4}| {:<9}| {:<10} | {:<10} | {}\n",
+            p.track_id,
+            format!(
+                "{}m",
+                crate::pitch_mapping::format_measure(
+                    p.total_distance_m,
+                    1,
+                    metrics.measurements_are_approximate
+                )
+            ),
+            crate::pitch_mapping::format_measure(
+                p.avg_speed_kmh,
+                1,
+                metrics.measurements_are_approximate
+            ),
+            crate::pitch_mapping::format_measure(
+                p.max_speed_kmh,
+                1,
+                metrics.measurements_are_approximate
+            ),
+            p.touches
         ));
     }
 
@@ -127,13 +150,14 @@ pub fn generate_text_report(
         report.push_str(&format!("Dominant phase: {}\n", phase));
     }
     for shape in metrics.coach_metrics.team_shapes.values() {
+        let approximate = metrics.measurements_are_approximate;
         report.push_str(&format!(
-            "{} | width {:.1}m | depth {:.1}m | line height {:.1}m | compactness {:.0} m^2\n",
+            "{} | width {}m | depth {}m | line height {}m | compactness {} m^2\n",
             team_label(shape.team, &metrics.coach_metrics),
-            shape.width_m,
-            shape.depth_m,
-            shape.line_height_m,
-            shape.compactness_m2
+            crate::pitch_mapping::format_measure(shape.width_m, 1, approximate),
+            crate::pitch_mapping::format_measure(shape.depth_m, 1, approximate),
+            crate::pitch_mapping::format_measure(shape.line_height_m, 1, approximate),
+            crate::pitch_mapping::format_measure(shape.compactness_m2, 0, approximate),
         ));
     }
 

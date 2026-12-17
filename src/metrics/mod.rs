@@ -32,6 +32,14 @@ pub struct ClipMetrics {
     pub events: events::EventAnalysis,
     pub duration_secs: f64,
     pub total_frames: u64,
+    /// True when metres come from the grass outline rather than pitch markings.
+    ///
+    /// Distances, thirds, and speeds are still computed, but they are not a measurement.
+    #[serde(default)]
+    pub measurements_are_approximate: bool,
+    /// Shown next to those numbers in the UI, the Events tab, and the text report.
+    #[serde(default)]
+    pub measurement_note: String,
 }
 
 /// Per-player metrics
@@ -104,6 +112,12 @@ pub fn compute_all_metrics(
         .map(|f| f.timestamp_secs)
         .unwrap_or(0.0);
     let total_frames = tracking.frame_tracks.len() as u64;
+    let measurements_are_approximate = mapper.calibration.basis.measurements_are_approximate();
+    let measurement_note = if measurements_are_approximate {
+        "Distances, thirds, and speeds are approximate. The mapping is the visible grass, not measured pitch markings.".to_string()
+    } else {
+        String::new()
+    };
 
     ClipMetrics {
         player_metrics,
@@ -117,6 +131,8 @@ pub fn compute_all_metrics(
         events,
         duration_secs: duration,
         total_frames,
+        measurements_are_approximate,
+        measurement_note,
     }
 }
 

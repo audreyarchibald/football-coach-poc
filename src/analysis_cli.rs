@@ -14,7 +14,8 @@ use crate::metrics::coach::{team_label, TeamId, TrackRole};
 use crate::metrics::events::events_tab_text;
 use crate::pitch_awareness::{auto_calibrate_frames, detect_relevant_segments};
 use crate::pitch_mapping::{
-    project_ball, CalibrationBasis, HomographyCalibration, PitchMapper, PITCH_LENGTH, PITCH_WIDTH,
+    project_ball, CalibrationBasis, HomographyCalibration, PitchMapper, Point2D, PITCH_LENGTH,
+    PITCH_WIDTH,
 };
 use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
 use crate::video_processor::{decode_all_frames, VideoFrame};
@@ -170,6 +171,26 @@ fn print_report(
         "line_landmarks: {}",
         analysis.calibration.line_correspondences.len()
     );
+    println!(
+        "measurements_are_approximate: {}",
+        metrics.measurements_are_approximate
+    );
+    if !metrics.measurement_note.is_empty() {
+        println!("measurement_note: {}", metrics.measurement_note);
+    }
+    let mut shapes: Vec<_> = coach.team_shapes.values().collect();
+    shapes.sort_by_key(|shape| team_label(shape.team, coach));
+    for shape in shapes {
+        println!(
+            "team_depth: {} {}",
+            team_label(shape.team, coach),
+            crate::pitch_mapping::format_measure(
+                shape.depth_m,
+                1,
+                metrics.measurements_are_approximate
+            )
+        );
+    }
 
     let (ball_frames, ball_boxes, player_boxes, keeper_boxes, referee_boxes) =
         count_detections(&analysis.detections);
@@ -287,7 +308,12 @@ fn print_report(
     println!("presses: {}", metrics.pressing_events.len());
     let mut zones: HashMap<String, usize> = HashMap::new();
     for event in &metrics.pressing_events {
-        *zones.entry(event.zone.to_string()).or_insert(0) += 1;
+        *zones
+            .entry(crate::pitch_mapping::qualify_zone(
+                &event.zone.to_string(),
+                metrics.measurements_are_approximate,
+            ))
+            .or_insert(0) += 1;
     }
     let mut zone_parts: Vec<_> = zones.into_iter().collect();
     zone_parts.sort();
@@ -322,9 +348,16 @@ fn print_report(
 
 fn print_events_tab(metrics: &crate::metrics::ClipMetrics) {
     let coach = &metrics.coach_metrics;
-    let text = events_tab_text(&metrics.events, |team| team_label(team, coach));
+    let text = events_tab_text(
+        &metrics.events,
+        metrics.measurements_are_approximate,
+        |team| team_label(team, coach),
+    );
     println!("events_tab_empty: {}", text.empty);
     println!("--- events tab ---");
+    if let Some(notice) = &text.notice {
+        println!("{notice}");
+    }
     if text.empty {
         println!("No passes or shots detected in this clip.");
         return;
@@ -470,6 +503,8 @@ fn save_annotations(
             &analysis.mapper,
             tracks,
             &analysis.metrics.coach_metrics.track_roles,
+            frame.image.width(),
+            frame.image.height(),
         );
         pitch.save(dir.join(format!("{name}_f{frame_index}_pitch.png")))?;
     }
@@ -522,6 +557,8 @@ fn draw_pitch(
     mapper: &PitchMapper,
     tracks: &FrameTracks,
     roles: &HashMap<u32, TrackRole>,
+    frame_width: u32,
+    frame_height: u32,
 ) -> RgbImage {
     let scale = 6.0;
     let margin = 16.0;
@@ -548,6 +585,7 @@ fn draw_pitch(
             *pixel = Rgb([230, 230, 230]);
         }
     }
+    draw_frame_footprint(&mut image, mapper, frame_width, frame_height, &map);
 
     let players: Vec<(f32, f32, f32, f32)> = tracks
         .tracks
@@ -671,8 +709,51 @@ fn fill_disc(image: &mut RgbImage, cx: i32, cy: i32, radius: i32, color: [u8; 3]
 fn basis_name(basis: CalibrationBasis) -> &'static str {
     match basis {
         CalibrationBasis::PitchLines => "pitch_lines",
+        CalibrationBasis::CenterCircle => "center_circle",
         CalibrationBasis::GrassEdges => "grass_edges",
         CalibrationBasis::ManualLandmarks => "manual",
+    }
+}
+
+/// Outline of the camera frame on the 105×68 diagram, so a midfield view is not
+/// drawn as if the whole pitch were in shot.
+fn draw_frame_footprint(
+    image: &mut RgbImage,
+    mapper: &PitchMapper,
+    frame_width: u32,
+    frame_height: u32,
+    map: &impl Fn(f64, f64) -> (i32, i32),
+) {
+    let corners = [
+        mapper.image_to_pitch(0.0, 0.0),
+        mapper.image_to_pitch(frame_width as f64, 0.0),
+        mapper.image_to_pitch(frame_width as f64, frame_height as f64),
+        mapper.image_to_pitch(0.0, frame_height as f64),
+    ];
+    let on_diagram = |point: Point2D| {
+        point.x.is_finite()
+            && point.y.is_finite()
+            && (-30.0..135.0).contains(&point.x)
+            && (-30.0..100.0).contains(&point.y)
+    };
+    let color = Rgb([255, 214, 80]);
+    for index in 0..4 {
+        let a = corners[index];
+        let b = corners[(index + 1) % 4];
+        if !on_diagram(a) || !on_diagram(b) || (a.x - b.x).hypot(a.y - b.y) > 80.0 {
+            continue;
+        }
+        let (x0, y0) = map(a.x, a.y);
+        let (x1, y1) = map(b.x, b.y);
+        let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            let x = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
+            let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+            if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height() {
+                image.put_pixel(x as u32, y as u32, color);
+            }
+        }
     }
 }
 

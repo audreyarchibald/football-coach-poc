@@ -33,10 +33,44 @@ pub enum CalibrationMode {
 pub enum CalibrationBasis {
     #[default]
     ManualLandmarks,
-    /// White pitch lines matched to the metre model.
+    /// White pitch lines matched to the metre model, including a penalty area or goal line.
     PitchLines,
-    /// Visible grass edges, used when line evidence is too weak.
+    /// Halfway line, both touchlines, and the centre circle. The 9.15 m radius
+    /// supplies the scale when the penalty areas are off screen.
+    CenterCircle,
+    /// Visible grass edges, used when line evidence is too weak to measure metres.
     GrassEdges,
+}
+
+impl CalibrationBasis {
+    /// Grass edges are the visible outline, not the 105×68 pitch. Metres, thirds,
+    /// and speeds from that mapping are a rough picture, not a measurement.
+    pub fn measurements_are_approximate(self) -> bool {
+        matches!(self, CalibrationBasis::GrassEdges)
+    }
+}
+
+/// A distance or speed for the UI, the Events tab, and the text report.
+///
+/// Approximate values are rounded and marked so they do not look measured.
+pub fn format_measure(value: f64, places: usize, approximate: bool) -> String {
+    if !value.is_finite() {
+        return "n/a".to_string();
+    }
+    if approximate {
+        format!("≈{value:.0}")
+    } else {
+        format!("{value:.prec$}", prec = places)
+    }
+}
+
+/// Third and lane names. An unmeasured mapping keeps the geometric name and says so.
+pub fn qualify_zone(label: &str, approximate: bool) -> String {
+    if approximate {
+        format!("{label} (approx)")
+    } else {
+        label.to_string()
+    }
 }
 
 impl std::fmt::Display for CalibrationMode {
@@ -60,6 +94,10 @@ pub enum PitchReferencePoint {
     CenterLineBottom,
     CenterCircleTop,
     CenterCircleBottom,
+    /// Leftmost point of the centre circle, 9.15 m toward the left goal.
+    CenterCircleLeft,
+    /// Rightmost point of the centre circle, 9.15 m toward the right goal.
+    CenterCircleRight,
     LeftPenaltySpot,
     RightPenaltySpot,
     LeftPenaltyAreaTopRight,
@@ -70,7 +108,7 @@ pub enum PitchReferencePoint {
 
 impl PitchReferencePoint {
     pub fn all() -> &'static [Self] {
-        const ALL: [PitchReferencePoint; 15] = [
+        const ALL: [PitchReferencePoint; 17] = [
             PitchReferencePoint::TopLeftCorner,
             PitchReferencePoint::TopRightCorner,
             PitchReferencePoint::BottomRightCorner,
@@ -80,6 +118,8 @@ impl PitchReferencePoint {
             PitchReferencePoint::CenterLineBottom,
             PitchReferencePoint::CenterCircleTop,
             PitchReferencePoint::CenterCircleBottom,
+            PitchReferencePoint::CenterCircleLeft,
+            PitchReferencePoint::CenterCircleRight,
             PitchReferencePoint::LeftPenaltySpot,
             PitchReferencePoint::RightPenaltySpot,
             PitchReferencePoint::LeftPenaltyAreaTopRight,
@@ -101,6 +141,8 @@ impl PitchReferencePoint {
             PitchReferencePoint::CenterLineBottom => "Halfway line bottom touchline",
             PitchReferencePoint::CenterCircleTop => "Center circle top",
             PitchReferencePoint::CenterCircleBottom => "Center circle bottom",
+            PitchReferencePoint::CenterCircleLeft => "Center circle left",
+            PitchReferencePoint::CenterCircleRight => "Center circle right",
             PitchReferencePoint::LeftPenaltySpot => "Left penalty spot",
             PitchReferencePoint::RightPenaltySpot => "Right penalty spot",
             PitchReferencePoint::LeftPenaltyAreaTopRight => "Left penalty box top-right",
@@ -121,6 +163,8 @@ impl PitchReferencePoint {
             PitchReferencePoint::CenterLineBottom => "HL-B",
             PitchReferencePoint::CenterCircleTop => "CC-T",
             PitchReferencePoint::CenterCircleBottom => "CC-B",
+            PitchReferencePoint::CenterCircleLeft => "CC-L",
+            PitchReferencePoint::CenterCircleRight => "CC-R",
             PitchReferencePoint::LeftPenaltySpot => "L-PS",
             PitchReferencePoint::RightPenaltySpot => "R-PS",
             PitchReferencePoint::LeftPenaltyAreaTopRight => "L-PB-T",
@@ -167,6 +211,14 @@ impl PitchReferencePoint {
             PitchReferencePoint::CenterCircleBottom => Point2D {
                 x: PITCH_LENGTH / 2.0,
                 y: PITCH_WIDTH / 2.0 + CENTER_CIRCLE_RADIUS,
+            },
+            PitchReferencePoint::CenterCircleLeft => Point2D {
+                x: PITCH_LENGTH / 2.0 - CENTER_CIRCLE_RADIUS,
+                y: PITCH_WIDTH / 2.0,
+            },
+            PitchReferencePoint::CenterCircleRight => Point2D {
+                x: PITCH_LENGTH / 2.0 + CENTER_CIRCLE_RADIUS,
+                y: PITCH_WIDTH / 2.0,
             },
             PitchReferencePoint::LeftPenaltySpot => Point2D {
                 x: PENALTY_SPOT_DISTANCE,
@@ -347,10 +399,17 @@ impl HomographyCalibration {
                     "Pitch lines {confidence:.0}% confidence ({count} landmarks). Distances use the line fit. Edit a landmark to correct it."
                 )
             }
+            CalibrationBasis::CenterCircle => {
+                let confidence = self.confidence.unwrap_or(0.0) * 100.0;
+                let count = self.line_correspondences.len().max(self.completion_count());
+                format!(
+                    "Centre circle and halfway line {confidence:.0}% confidence ({count} landmarks). Penalty areas are off screen, so the scale is the 9.15 m circle. Distances use that fit. Edit a landmark to correct it."
+                )
+            }
             CalibrationBasis::GrassEdges => {
                 let confidence = self.confidence.unwrap_or(0.0) * 100.0;
                 format!(
-                    "Grass outline only (line fit {confidence:.0}%). Distances are approximate until you set 4 landmarks."
+                    "Grass outline only (line fit {confidence:.0}%). Distances, thirds, and speeds are approximate until you set 4 landmarks."
                 )
             }
             CalibrationBasis::ManualLandmarks => {
