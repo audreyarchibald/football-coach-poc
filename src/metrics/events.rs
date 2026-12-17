@@ -1,14 +1,16 @@
 // metrics/events.rs — Rule-based pass and shot detection.
 //
-// A player controls the ball while they are the nearest player and the ball is
-// within the same radius used by possession tracking. A pass is that control
-// ending and the next control belonging to someone else: a teammate completes
-// it, an opponent intercepts it. A shot is a fast ball flight toward a goal
-// that finishes on or past the goal line, inside the goal mouth. Short gaps
-// where the ball detector drops frames do not break an ongoing control spell
-// and do not drop a pass or shot that is still in flight.
+// A player controls the ball on a real detection when it is at their feet:
+// the ball sits in the lower part of their box, not merely somewhere inside
+// the 3 m possession radius, and the box is a person rather than a ball-sized
+// patch. A pass is that touch ending and the next touch belonging to someone
+// else: a teammate completes it, an opponent intercepts it. A shot is a fast
+// ball flight toward a goal that finishes on or past the goal line, inside
+// the goal mouth. A hole with no ball detection longer than
+// `ball_gap_tolerance_secs` ends a touch and also ends a pass or shot flight.
+// Straight-line fills between sightings are not touches.
 
-use crate::detection::COCO_SPORTS_BALL;
+use crate::detection::{BBox, COCO_SPORTS_BALL};
 use crate::metrics::coach::{eligible_outfield_player, TeamId, TrackRole};
 use crate::pitch_mapping::{
     pitch_distance, project_ball, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
@@ -24,9 +26,9 @@ pub const GOAL_WIDTH_M: f64 = 7.32;
 /// tracking noise. Exposed so tests and the report can name the rules.
 #[derive(Debug, Clone, Copy)]
 pub struct EventThresholds {
-    /// Nearest player is in control inside this distance (meters).
+    /// A ball at the feet is still ignored when the pitch distance is beyond this.
     pub control_distance_m: f64,
-    /// Ball-detector dropouts shorter than this stay inside the current spell.
+    /// A ball-detector hole longer than this ends a touch, a pass, and a shot.
     pub ball_gap_tolerance_secs: f64,
     /// Ignore control changes closer than this; they are duels, not passes.
     pub min_pass_distance_m: f64,
@@ -195,14 +197,25 @@ impl EventAnalysis {
     }
 }
 
-/// One ball observation. Frames where the detector missed the ball are omitted
-/// so a short gap can be measured from the timestamps on either side.
+/// How far past each side of a player box, in body-heights, the ball may sit
+/// and still be at the feet. A foot is just outside the torso.
+const FEET_SIDE_PAD: f32 = 0.30;
+/// How far below the box, in body-heights, the ball may sit and still be on
+/// the foot. Further below is grass in front of the player.
+const FEET_BELOW_PAD: f32 = 0.18;
+/// A box smaller than this multiple of the ball, on both sides, is not a person.
+const MIN_PLAYER_TO_BALL: f32 = 2.0;
+
+/// One real ball detection. Frames where the detector missed the ball are
+/// omitted, so a hole shows up as a jump in the timestamps. Filled-in boxes
+/// between sightings are not samples.
 struct BallSample {
     frame: u64,
     t: f64,
     pos: Point2D,
-    /// Nearest player, when that player is inside the control radius.
+    /// Player with the ball at their feet, when this detection is on the ground.
     carrier: Option<u32>,
+    on_ground: bool,
 }
 
 struct ControlSpell {
@@ -258,7 +271,7 @@ pub fn detect_events_with_thresholds(
             shots.push(shot);
             continue;
         }
-        if let Some(pass) = pass_between(released, received, &thresholds) {
+        if let Some(pass) = pass_between(released, received, &samples, &thresholds) {
             passes.push(pass);
         }
     }
@@ -309,7 +322,7 @@ fn collect_ball_samples(
         let Some(ball) = frame
             .tracks
             .iter()
-            .find(|track| track.class_id == COCO_SPORTS_BALL)
+            .find(|track| track.class_id == COCO_SPORTS_BALL && track.time_since_update == 0)
         else {
             continue;
         };
@@ -331,43 +344,45 @@ fn collect_ball_samples(
                 .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
                 .collect::<Vec<_>>(),
         );
-        // A ball above a nearby outfield player's hips is drawn at their feet
-        // and is not a ground touch. Do not treat that frame as control, and
-        // do not use the snapped feet point as the ball's pitch position.
-        if !projection.on_ground {
-            continue;
-        }
-        let pos = projection.pitch;
+        // The ball's own ground point. An airborne box is not snapped onto a
+        // player's feet: that point is only a drawing aid, and it is not where
+        // the ball was released or struck.
+        let pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
         if !pos.x.is_finite() || !pos.y.is_finite() {
             continue;
         }
 
-        let nearest = outfield
-            .iter()
-            .filter_map(|player| {
-                let player_pos = mapper.bbox_to_pitch(
-                    player.bbox.x1,
-                    player.bbox.y1,
-                    player.bbox.x2,
-                    player.bbox.y2,
-                );
-                if !player_pos.x.is_finite() || !player_pos.y.is_finite() {
-                    return None;
-                }
-                let distance = pitch_distance(&pos, &player_pos);
-                distance.is_finite().then_some((player.track_id, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-
-        let carrier = nearest
-            .filter(|(_, distance)| *distance <= thresholds.control_distance_m)
-            .map(|(id, _)| id);
+        let carrier = if projection.on_ground {
+            outfield
+                .iter()
+                .filter(|player| !ball_sized_box(&player.bbox, &ball.bbox))
+                .filter(|player| ball_at_feet(&ball.bbox, &player.bbox))
+                .filter_map(|player| {
+                    let player_pos = mapper.bbox_to_pitch(
+                        player.bbox.x1,
+                        player.bbox.y1,
+                        player.bbox.x2,
+                        player.bbox.y2,
+                    );
+                    if !player_pos.x.is_finite() || !player_pos.y.is_finite() {
+                        return None;
+                    }
+                    let distance = pitch_distance(&pos, &player_pos);
+                    (distance.is_finite() && distance <= thresholds.control_distance_m)
+                        .then_some((player.track_id, distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        } else {
+            None
+        };
 
         samples.push(BallSample {
             frame: frame.frame_index,
             t: frame.timestamp_secs,
             pos,
             carrier,
+            on_ground: projection.on_ground,
         });
     }
     samples
@@ -432,6 +447,7 @@ fn control_spells(
 fn pass_between(
     released: &ControlSpell,
     received: &ControlSpell,
+    samples: &[BallSample],
     thresholds: &EventThresholds,
 ) -> Option<PassEvent> {
     if released.player_id == received.player_id {
@@ -439,6 +455,17 @@ fn pass_between(
     }
     let flight = received.start_secs - released.end_secs;
     if !(0.0..=thresholds.max_pass_flight_secs).contains(&flight) {
+        return None;
+    }
+    // The 3.5 s flight limit is not a licence to skip a second with no ball.
+    // The same short dropout allowed inside one touch is the longest hole a
+    // pass may cross.
+    if !flight_is_tracked(
+        samples,
+        released.end_secs,
+        received.start_secs,
+        thresholds.ball_gap_tolerance_secs,
+    ) {
         return None;
     }
     let distance_m = pitch_distance(&released.end_pos, &received.start_pos);
@@ -472,12 +499,22 @@ fn shot_from_release(
     until_secs: f64,
     thresholds: &EventThresholds,
 ) -> Option<ShotEvent> {
+    let mut previous_t = released.end_secs;
     for sample in samples {
         if sample.t <= released.end_secs + 1e-6 {
             continue;
         }
         if sample.t > until_secs + 1e-6 {
             break;
+        }
+        // Same hole limit as a pass: a strike is not inferred across a stretch
+        // where the ball was not detected.
+        if sample.t - previous_t > thresholds.ball_gap_tolerance_secs {
+            break;
+        }
+        previous_t = sample.t;
+        if !sample.on_ground {
+            continue;
         }
         let flight = sample.t - released.end_secs;
         if flight > thresholds.max_shot_flight_secs {
@@ -531,6 +568,54 @@ fn finish_side(pos: &Point2D, thresholds: &EventThresholds) -> Option<bool> {
         (false, true) => Some(false),
         _ => None,
     }
+}
+
+/// True when real detections cover `[start, end]` with no hole longer than `max_gap`.
+fn flight_is_tracked(samples: &[BallSample], start: f64, end: f64, max_gap: f64) -> bool {
+    let mut previous = start;
+    let mut reached_end = false;
+    for sample in samples {
+        if sample.t + 1e-6 < start {
+            continue;
+        }
+        if sample.t > end + 1e-6 {
+            break;
+        }
+        if sample.t - previous > max_gap {
+            return false;
+        }
+        previous = sample.t;
+        if sample.t + 1e-3 >= end {
+            reached_end = true;
+        }
+    }
+    reached_end && end - previous <= max_gap
+}
+
+/// A standing player is several times the ball. A grass patch the size of the
+/// ball is not someone who can pass it.
+fn ball_sized_box(player: &BBox, ball: &BBox) -> bool {
+    let height = (player.y2 - player.y1).abs();
+    let width = (player.x2 - player.x1).abs();
+    let ball_height = (ball.y2 - ball.y1).abs().max(1.0);
+    let ball_width = (ball.x2 - ball.x1).abs().max(1.0);
+    height < ball_height * MIN_PLAYER_TO_BALL && width < ball_width * MIN_PLAYER_TO_BALL
+}
+
+/// The ball is at the feet when it sits in the lower body, or just under the
+/// box, and not a stride out in the grass.
+fn ball_at_feet(ball: &BBox, player: &BBox) -> bool {
+    let top = player.y1.min(player.y2);
+    let feet = player.y1.max(player.y2);
+    let height = (feet - top).max(1.0);
+    let ball_cx = (ball.x1 + ball.x2) * 0.5;
+    let side = height * FEET_SIDE_PAD;
+    if ball_cx < player.x1.min(player.x2) - side || ball_cx > player.x1.max(player.x2) + side {
+        return false;
+    }
+    let knees = top + height * 0.55;
+    let ball_bottom = ball.y1.max(ball.y2);
+    ball_bottom >= knees && ball_bottom <= feet + height * FEET_BELOW_PAD
 }
 
 fn aimed_at_goal(
@@ -791,8 +876,16 @@ mod tests {
         }
     }
 
+    /// A standing player: much taller than the ball, feet at `y`.
     fn player(id: u32, x: f32, y: f32) -> TrackedObject {
-        tracked(id, 0, "Player", x, y)
+        let mut person = tracked(id, 0, "Player", x, y);
+        person.bbox = BBox {
+            x1: x - 0.4,
+            y1: y - 2.4,
+            x2: x + 0.4,
+            y2: y,
+        };
+        person
     }
 
     fn ball(x: f32, y: f32) -> TrackedObject {
@@ -1122,7 +1215,7 @@ mod tests {
                 vec![
                     player(1, 20.0, 34.0),
                     tracked(8, 100, "Referee", 20.3, 34.0),
-                    player(2, 56.5, 40.0),
+                    player(2, 55.0, 40.0),
                     player(9, 54.9, 40.0),
                     ball(20.4, 34.0),
                 ],
@@ -1133,7 +1226,7 @@ mod tests {
                 vec![
                     player(1, 20.0, 34.0),
                     tracked(8, 100, "Referee", 20.3, 34.0),
-                    player(2, 56.5, 40.0),
+                    player(2, 55.0, 40.0),
                     player(9, 54.9, 40.0),
                     ball(20.5, 34.0),
                 ],
@@ -1144,7 +1237,7 @@ mod tests {
                 vec![
                     player(1, 20.0, 34.0),
                     tracked(8, 100, "Referee", 40.0, 36.0),
-                    player(2, 56.5, 40.0),
+                    player(2, 55.0, 40.0),
                     player(9, 54.9, 40.0),
                     ball(40.0, 36.0),
                 ],
@@ -1155,7 +1248,7 @@ mod tests {
                 vec![
                     player(1, 20.0, 34.0),
                     tracked(8, 100, "Referee", 54.6, 40.0),
-                    player(2, 56.5, 40.0),
+                    player(2, 55.0, 40.0),
                     player(9, 54.9, 40.0),
                     ball(54.8, 40.0),
                 ],
@@ -1166,7 +1259,7 @@ mod tests {
                 vec![
                     player(1, 20.0, 34.0),
                     tracked(8, 100, "Referee", 54.6, 40.0),
-                    player(2, 56.5, 40.0),
+                    player(2, 55.0, 40.0),
                     player(9, 54.9, 40.0),
                     ball(54.9, 40.0),
                 ],
@@ -1245,6 +1338,234 @@ mod tests {
         );
         assert!(events.shots.is_empty());
         assert!(events.by_player.iter().all(|player| player.track_id != 2));
+    }
+
+    /// The ball leaves a foot, is missed for well over the short dropout, then
+    /// another player has it. That hole is not a pass, even though it is under
+    /// the 3.5 s flight limit.
+    #[test]
+    fn a_pass_is_not_declared_across_a_long_detection_hole() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA), (2, TeamId::TeamA)]);
+        let result = tracking(vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.3, 34.0),
+                ],
+            ),
+            frame(
+                1,
+                0.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            frame(
+                2,
+                1.6,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.7, 34.0),
+                ],
+            ),
+            frame(
+                3,
+                1.8,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.8, 34.0),
+                ],
+            ),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
+
+        assert!(
+            events.passes.is_empty(),
+            "1.4 s with no ball is not a completed pass"
+        );
+        assert!(events.shots.is_empty());
+    }
+
+    /// After the ball leaves the foot it can still be the nearest player inside
+    /// 3 m. The release stays the last frame at the feet, not that grass frame.
+    #[test]
+    fn release_is_the_last_touch_at_the_feet_not_a_nearby_loose_ball() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA), (2, TeamId::TeamA)]);
+        let result = tracking(vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.3, 34.0),
+                ],
+            ),
+            frame(
+                1,
+                0.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            // 2.4 m to the side: inside the old 3 m radius, out in the grass.
+            frame(
+                2,
+                0.4,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(22.8, 34.0),
+                ],
+            ),
+            frame(
+                3,
+                0.6,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(23.0, 34.0),
+                ],
+            ),
+            frame(
+                4,
+                0.8,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(40.0, 34.0),
+                ],
+            ),
+            frame(
+                5,
+                1.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.7, 34.0),
+                ],
+            ),
+            frame(
+                6,
+                1.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.8, 34.0),
+                ],
+            ),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
+
+        assert_eq!(events.passes.len(), 1);
+        let pass = &events.passes[0];
+        assert_eq!(pass.passer_id, 1);
+        assert_eq!(pass.receiver_id, 2);
+        assert_eq!(pass.outcome, PassOutcome::Completed);
+        assert_eq!(pass.start_frame, 1, "release is the foot, not the grass");
+        assert!(near(pass.start_pos.x, 20.4), "start x {}", pass.start_pos.x);
+        assert!(near(pass.end_pos.x, 54.7), "end x {}", pass.end_pos.x);
+    }
+
+    /// A grass patch the size of the ball can be the nearest "player". It is
+    /// not the passer; the real player at the ball is.
+    #[test]
+    fn a_ball_sized_box_is_not_the_passer() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA), (2, TeamId::TeamA), (9, TeamId::TeamA)]);
+        let mut blob = tracked(9, 0, "Player", 20.4, 34.0);
+        blob.bbox = BBox {
+            x1: 19.9,
+            y1: 33.0,
+            x2: 20.9,
+            y2: 34.0,
+        };
+        let result = tracking(vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    blob.clone(),
+                    player(2, 55.0, 34.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            frame(
+                1,
+                0.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    blob,
+                    player(2, 55.0, 34.0),
+                    ball(20.4, 34.0),
+                ],
+            ),
+            frame(
+                2,
+                0.6,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(40.0, 34.0),
+                ],
+            ),
+            frame(
+                3,
+                1.0,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.7, 34.0),
+                ],
+            ),
+            frame(
+                4,
+                1.2,
+                vec![
+                    player(1, 20.0, 34.0),
+                    player(2, 55.0, 34.0),
+                    ball(54.8, 34.0),
+                ],
+            ),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
+
+        assert_eq!(events.passes.len(), 1);
+        assert_eq!(events.passes[0].passer_id, 1);
+        assert_eq!(events.passes[0].receiver_id, 2);
+        assert!(events.by_player.iter().all(|player| player.track_id != 9));
+    }
+
+    /// A ball that appears in the goal after a long miss is not a shot.
+    #[test]
+    fn a_shot_is_not_declared_across_a_long_detection_hole() {
+        let mapper = identity_mapper();
+        let assignments = teams(&[(1, TeamId::TeamA)]);
+        let result = tracking(vec![
+            frame(0, 0.0, vec![player(1, 72.0, 34.0), ball(72.3, 34.0)]),
+            frame(1, 0.2, vec![player(1, 72.0, 34.0), ball(72.4, 34.0)]),
+            frame(2, 1.8, vec![player(1, 72.0, 34.0), ball(106.5, 34.1)]),
+        ]);
+
+        let events = detect_events(&result, &mapper, &assignments, &HashMap::new());
+
+        assert!(events.shots.is_empty(), "a 1.6 s hole is not a strike");
+        assert!(events.passes.is_empty());
     }
 
     #[test]
