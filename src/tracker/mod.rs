@@ -5,6 +5,14 @@ pub mod bytetrack;
 use crate::detection::BBox;
 use serde::{Deserialize, Serialize};
 
+/// Torso colour used to tell two nearby players apart. Absent when the crop was grass or too small.
+#[derive(Debug, Clone, Copy)]
+pub struct JerseyColour {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
 /// A tracked object with persistent ID
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedObject {

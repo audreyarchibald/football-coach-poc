@@ -7,6 +7,7 @@
 //! penalty area, and a referee otherwise.
 
 use crate::pitch_mapping::{PENALTY_AREA_DEPTH, PITCH_LENGTH};
+use image::RgbImage;
 use std::collections::HashMap;
 
 /// Which group a track belongs to after jersey-colour clustering.
@@ -103,7 +104,10 @@ pub fn is_grass_pixel(r: f32, g: f32, b: f32) -> bool {
     } else {
         60.0 * (((r - g) / delta) + 4.0)
     };
-    (70.0..=165.0).contains(&hue) && g >= r && g >= b
+    // Pitch green sits well below a floodlit shirt. A neon or lime kit is the
+    // jersey, and dropping it leaves that side with no colour of its own.
+    let lightness = (max + min) * 0.5;
+    (70.0..=165.0).contains(&hue) && g >= r && g >= b && lightness < 0.56
 }
 
 /// Average non-grass pixels in Lab and return sRGB plus HSV saturation.
@@ -133,7 +137,48 @@ pub fn average_jersey_rgb(pixels: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, 
     Some((r, g, b, saturation(r, g, b)))
 }
 
+/// Mean torso colour inside a person box, ignoring grass. `None` when too few pixels remain.
+pub fn jersey_rgb_from_image(
+    image: &RgbImage,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    let left = x1.floor() as i32;
+    let right = x2.ceil() as i32;
+    let top = y1.floor() as i32;
+    let bottom = y2.ceil() as i32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+
+    let jersey_top = top + ((bottom - top) as f32 * 0.18) as i32;
+    let jersey_bottom = top + ((bottom - top) as f32 * 0.52) as i32;
+    let jersey_left = left + ((right - left) as f32 * 0.18) as i32;
+    let jersey_right = right - ((right - left) as f32 * 0.18) as i32;
+
+    let mut pixels = Vec::new();
+    for y in jersey_top.max(0)..jersey_bottom.min(height) {
+        for x in jersey_left.max(0)..jersey_right.min(width) {
+            let pixel = image.get_pixel(x as u32, y as u32).0;
+            pixels.push((
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+            ));
+        }
+    }
+    average_jersey_rgb(&pixels)
+}
+
 /// Cluster tracks by jersey colour. One label per track id.
+///
+/// A track whose frames vote for both kits in similar numbers is left out of the map.
+/// That is an identity mix-up, not a third shirt, and guessing the louder colour paints
+/// the wrong team on the player.
 pub fn classify_jersey_samples(samples: &[JerseySample]) -> HashMap<u32, JerseyClass> {
     let mut grouped: HashMap<u32, Vec<JerseySample>> = HashMap::new();
     for sample in samples {
@@ -162,8 +207,9 @@ pub fn classify_jersey_samples(samples: &[JerseySample]) -> HashMap<u32, JerseyC
     let mut roles = HashMap::with_capacity(prototypes.len());
     for prototype in &prototypes {
         let observations = &grouped[&prototype.track_id];
-        let class = vote_track(observations, cent_a, cent_b, threshold, prototype);
-        roles.insert(prototype.track_id, class);
+        if let Some(class) = vote_track(observations, cent_a, cent_b, threshold, prototype) {
+            roles.insert(prototype.track_id, class);
+        }
     }
 
     demote_singleton_teams(&mut roles, &prototypes);
@@ -220,7 +266,7 @@ fn vote_track(
     cent_b: Lab,
     threshold: f32,
     prototype: &Prototype,
-) -> JerseyClass {
+) -> Option<JerseyClass> {
     let mut votes_a = 0usize;
     let mut votes_b = 0usize;
     let mut votes_out = 0usize;
@@ -233,22 +279,30 @@ fn vote_track(
         }
     }
 
+    // Both kits on one track, in similar amounts: the id followed two players.
+    // Leaving it unassigned is safer than painting the louder shirt on both.
+    let team_votes = votes_a + votes_b;
+    let minority = votes_a.min(votes_b);
+    if minority >= 2 && minority * 5 >= team_votes * 2 {
+        return None;
+    }
+
     if votes_a > votes_b && votes_a >= votes_out {
-        JerseyClass::TeamA
+        Some(JerseyClass::TeamA)
     } else if votes_b > votes_a && votes_b >= votes_out {
-        JerseyClass::TeamB
+        Some(JerseyClass::TeamB)
     } else if votes_a == votes_b && votes_a > votes_out {
-        match nearest_team(prototype.lab, cent_a, cent_b, threshold) {
-            Some(class) => class,
-            None => outlier_role(prototype),
-        }
+        Some(
+            nearest_team(prototype.lab, cent_a, cent_b, threshold)
+                .unwrap_or_else(|| outlier_role(prototype)),
+        )
     } else if votes_out > votes_a && votes_out > votes_b {
-        outlier_role(prototype)
+        Some(outlier_role(prototype))
     } else {
-        match nearest_team(prototype.lab, cent_a, cent_b, threshold) {
-            Some(class) => class,
-            None => outlier_role(prototype),
-        }
+        Some(
+            nearest_team(prototype.lab, cent_a, cent_b, threshold)
+                .unwrap_or_else(|| outlier_role(prototype)),
+        )
     }
 }
 
@@ -722,6 +776,33 @@ mod tests {
         assert!(!is_grass_pixel(0.86, 0.07, 0.09));
         assert!(!is_grass_pixel(0.95, 0.82, 0.08));
         assert!(!is_grass_pixel(0.93, 0.93, 0.93));
+        // A lime shirt is brighter than the pitch and has to stay a jersey.
+        assert!(!is_grass_pixel(0.55, 0.90, 0.48));
+    }
+
+    #[test]
+    fn a_lime_shirt_is_its_own_team() {
+        let pixels = vec![(0.55, 0.90, 0.48); 40];
+        let (r, g, b, _) = average_jersey_rgb(&pixels).expect("lime shirt should keep its colour");
+        assert!(
+            g > r + 0.2 && g > b,
+            "lime crop became {r:.2},{g:.2},{b:.2}"
+        );
+
+        let mut samples = Vec::new();
+        for id in 1..=6 {
+            samples.push(sample(id, (0.86, 0.86, 0.84), 40.0));
+        }
+        for id in 7..=11 {
+            samples.push(sample(id, (0.55, 0.90, 0.48), 55.0));
+        }
+        let roles = classify_jersey_samples(&samples);
+        let white = team_of(&roles, 1);
+        let lime = team_of(&roles, 7);
+        assert_ne!(white, lime);
+        for id in 7..=11 {
+            assert_eq!(roles.get(&id).copied(), Some(lime));
+        }
     }
 
     #[test]
@@ -737,5 +818,53 @@ mod tests {
     fn all_grass_crop_has_no_jersey_colour() {
         let pixels = vec![(0.20, 0.55, 0.15); 30];
         assert!(average_jersey_rgb(&pixels).is_none());
+    }
+
+    #[test]
+    fn a_light_shirt_is_not_given_the_red_team() {
+        let mut samples = Vec::new();
+        for id in 1..=6 {
+            samples.push(sample(id, (0.86, 0.07, 0.09), 40.0));
+        }
+        for id in 7..=10 {
+            samples.push(sample(id, (0.07, 0.16, 0.82), 60.0));
+        }
+        samples.push(sample(30, (0.92, 0.91, 0.88), 48.0));
+
+        let roles = classify_jersey_samples(&samples);
+        let red = team_of(&roles, 1);
+        assert_ne!(roles.get(&30).copied(), Some(red));
+        assert!(
+            matches!(
+                roles.get(&30).copied(),
+                Some(JerseyClass::Referee) | Some(JerseyClass::Goalkeeper) | None
+            ),
+            "light shirt landed on a team: {:?}",
+            roles.get(&30)
+        );
+    }
+
+    #[test]
+    fn mixed_kit_votes_stay_unassigned() {
+        let mut samples = Vec::new();
+        for id in 1..=6 {
+            samples.push(sample(id, (0.86, 0.07, 0.09), 40.0));
+        }
+        for id in 7..=10 {
+            samples.push(sample(id, (0.07, 0.16, 0.82), 60.0));
+        }
+        for _ in 0..3 {
+            samples.push(sample(50, (0.86, 0.07, 0.09), 45.0));
+            samples.push(sample(50, (0.07, 0.16, 0.82), 45.0));
+        }
+
+        let roles = classify_jersey_samples(&samples);
+        assert!(
+            roles.get(&50).is_none(),
+            "a track voting for both kits should stay unassigned, got {:?}",
+            roles.get(&50)
+        );
+        assert_eq!(team_of(&roles, 1), team_of(&roles, 6));
+        assert_ne!(team_of(&roles, 1), team_of(&roles, 7));
     }
 }

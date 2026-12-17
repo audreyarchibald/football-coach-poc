@@ -244,8 +244,10 @@ fn print_report(
     };
     println!("unique_player_tracks: {}", tracks.len());
     println!("max_simultaneous_players: {max_simultaneous}");
+    let max_secs = lengths.last().copied().unwrap_or(0.0);
     println!("player_tracks_under_1s: {short_tracks}");
     println!("median_player_track_secs: {median:.2}");
+    println!("max_player_track_secs: {max_secs:.2}");
 
     let mut team_a = 0usize;
     let mut team_b = 0usize;
@@ -445,7 +447,7 @@ fn save_annotations(
     analysis: &crate::pipeline::LoadedClipAnalysis,
 ) -> Result<()> {
     let by_index = frame_map(frames);
-    for secs in [2.0, 10.0, 18.0, 26.0] {
+    for secs in [2.0, 4.2, 10.0, 18.0, 26.0] {
         let Some(frame) = nearest_frame(frames, secs) else {
             continue;
         };
@@ -468,8 +470,22 @@ fn save_annotations(
                 2,
             );
         }
-        let path = dir.join(format!("boxes_{secs:.0}s_f{}.png", frame.index));
+        let path = dir.join(format!("boxes_{secs:.1}s_f{}.png", frame.index));
         image.save(&path)?;
+        if let Some(tracks) = analysis
+            .tracking
+            .frame_tracks
+            .iter()
+            .find(|tracks| tracks.frame_index == frame.index)
+        {
+            let mut labelled = frame.image.clone();
+            draw_tracks(
+                &mut labelled,
+                tracks,
+                &analysis.metrics.coach_metrics.track_roles,
+            );
+            labelled.save(dir.join(format!("tracks_{secs:.1}s_f{}.png", frame.index)))?;
+        }
     }
 
     let mut moments: Vec<(String, u64)> = Vec::new();
@@ -541,16 +557,85 @@ fn nearest_frame(frames: &[VideoFrame], secs: f64) -> Option<&VideoFrame> {
 
 fn draw_tracks(image: &mut RgbImage, tracks: &FrameTracks, roles: &HashMap<u32, TrackRole>) {
     for track in &tracks.tracks {
+        let color = track_color(track, roles);
         stroke_rect(
             image,
             track.bbox.x1,
             track.bbox.y1,
             track.bbox.x2,
             track.bbox.y2,
-            track_color(track, roles),
+            color,
             2,
         );
+        draw_label(
+            image,
+            track.bbox.x1,
+            track.bbox.y1,
+            &track.track_id.to_string(),
+            color,
+        );
     }
+}
+
+/// 3×5 digits, scaled up so a track id is readable on a 720p frame.
+fn draw_label(image: &mut RgbImage, x: f32, y: f32, text: &str, color: [u8; 3]) {
+    let scale = 3i32;
+    let glyph_w = 3 * scale;
+    let glyph_h = 5 * scale;
+    let gap = scale;
+    let width = text.len() as i32 * (glyph_w + gap);
+    let left = x.round() as i32;
+    let top = (y.round() as i32 - glyph_h - 4).max(0);
+    for py in top..top + glyph_h + 2 {
+        for px in left..left + width + 2 {
+            if px >= 0 && py >= 0 && (px as u32) < image.width() && (py as u32) < image.height() {
+                image.put_pixel(px as u32, py as u32, Rgb([0, 0, 0]));
+            }
+        }
+    }
+    let rgb = Rgb(color);
+    for (index, ch) in text.chars().enumerate() {
+        let Some(rows) = digit_rows(ch) else {
+            continue;
+        };
+        let origin_x = left + index as i32 * (glyph_w + gap);
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let px = origin_x + col * scale + sx;
+                        let py = top + row as i32 * scale + sy;
+                        if px >= 0
+                            && py >= 0
+                            && (px as u32) < image.width()
+                            && (py as u32) < image.height()
+                        {
+                            image.put_pixel(px as u32, py as u32, rgb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn digit_rows(ch: char) -> Option<[u8; 5]> {
+    Some(match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b001, 0b001, 0b001],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        _ => return None,
+    })
 }
 
 fn draw_pitch(

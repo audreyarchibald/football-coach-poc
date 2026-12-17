@@ -6,7 +6,8 @@
 
 use crate::detection::config::DetectorConfig;
 use crate::detection::yolo::YoloDetector;
-use crate::detection::FrameDetections;
+use crate::detection::{is_person_class, FrameDetections};
+use crate::metrics::team_color::jersey_rgb_from_image;
 use crate::metrics::ClipMetrics;
 use crate::pitch_awareness::{
     build_detection_sampling_plan, expand_sampled_frame_indices, filter_pitch_frames,
@@ -15,6 +16,7 @@ use crate::pitch_awareness::{
 };
 use crate::pitch_mapping::{CalibrationMode, HomographyCalibration, PitchMapper};
 use crate::tactical_insights::TacticalInsight;
+use crate::tracker::JerseyColour;
 use crate::tracker::TrackingResult;
 use crate::video_processor::VideoFrame;
 use std::path::Path;
@@ -180,12 +182,13 @@ where
     on_event(PipelineEvent::Detections(detections.clone()));
 
     on_event(PipelineEvent::Tracker);
-    let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(18, 2, 0.25);
+    let mut tracker = crate::tracker::bytetrack::ByteTracker::with_params(18, 3, 0.25);
     tracker.set_score_thresholds(
         detector.config().conf_threshold,
         detector.config().ball_conf_threshold,
     );
-    let tracking_result = tracker.track_all(&detections);
+    let colours = person_jersey_colours(&analysis_frames, &detections);
+    let tracking_result = tracker.track_all_coloured(&detections, &colours);
     on_event(PipelineEvent::Tracking(tracking_result.clone()));
 
     let effective_calibration =
@@ -227,4 +230,35 @@ where
         analysed_frames,
         detector_summary,
     })
+}
+
+fn person_jersey_colours(
+    frames: &[VideoFrame],
+    detections: &[FrameDetections],
+) -> Vec<Vec<Option<JerseyColour>>> {
+    detections
+        .iter()
+        .enumerate()
+        .map(|(index, frame_detections)| {
+            let image = frames.get(index).map(|frame| &frame.image);
+            frame_detections
+                .detections
+                .iter()
+                .map(|detection| {
+                    if !is_person_class(detection.class_id) {
+                        return None;
+                    }
+                    let image = image?;
+                    jersey_rgb_from_image(
+                        image,
+                        detection.bbox.x1,
+                        detection.bbox.y1,
+                        detection.bbox.x2,
+                        detection.bbox.y2,
+                    )
+                    .map(|(r, g, b, _)| JerseyColour { r, g, b })
+                })
+                .collect()
+        })
+        .collect()
 }

@@ -1,7 +1,7 @@
 use super::TimedPosition;
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::team_color::{
-    average_jersey_rgb, classify_jersey_samples, JerseyClass, JerseySample,
+    classify_jersey_samples, jersey_rgb_from_image, JerseyClass, JerseySample,
 };
 use crate::pitch_mapping::PitchMapper;
 use crate::pitch_mapping::{pitch_distance, PitchArea, Point2D, PITCH_LENGTH};
@@ -342,32 +342,44 @@ fn collect_track_color_signatures(
 ) -> HashMap<u32, Vec<ColorSignature>> {
     let frame_lookup: HashMap<u64, &VideoFrame> =
         frames.iter().map(|frame| (frame.index, frame)).collect();
-    let mut signatures: HashMap<u32, Vec<ColorSignature>> = HashMap::new();
-
-    for frame_tracks in tracking
-        .frame_tracks
-        .iter()
-        .step_by((tracking.frame_tracks.len() / 20).max(1))
-    {
-        let Some(frame) = frame_lookup.get(&frame_tracks.frame_index) else {
-            continue;
-        };
-
+    let mut appearances: HashMap<u32, Vec<(u64, crate::detection::BBox)>> = HashMap::new();
+    for frame_tracks in &tracking.frame_tracks {
         for track in &frame_tracks.tracks {
-            if track.class_name != "Player" {
+            if track.class_name != "Player" || track.time_since_update != 0 {
                 continue;
             }
-            if let Some(signature) = extract_jersey_signature(
-                &frame.image,
-                track.bbox.x1,
-                track.bbox.y1,
-                track.bbox.x2,
-                track.bbox.y2,
-            ) {
-                signatures
-                    .entry(track.track_id)
-                    .or_default()
-                    .push(signature);
+            appearances
+                .entry(track.track_id)
+                .or_default()
+                .push((frame_tracks.frame_index, track.bbox));
+        }
+    }
+
+    // A handful of frames spread across this track, not a stride of the whole clip.
+    // The old stride skipped tracks that lived between the sampled frames, and those
+    // players were left with no team.
+    const MAX_SAMPLES: usize = 8;
+    let mut signatures: HashMap<u32, Vec<ColorSignature>> = HashMap::new();
+    for (track_id, observations) in appearances {
+        let count = observations.len();
+        if count == 0 {
+            continue;
+        }
+        let take = MAX_SAMPLES.min(count);
+        for slot in 0..take {
+            let index = if take == 1 {
+                0
+            } else {
+                slot * (count - 1) / (take - 1)
+            };
+            let (frame_index, bbox) = observations[index];
+            let Some(frame) = frame_lookup.get(&frame_index) else {
+                continue;
+            };
+            if let Some(signature) =
+                extract_jersey_signature(&frame.image, bbox.x1, bbox.y1, bbox.x2, bbox.y2)
+            {
+                signatures.entry(track_id).or_default().push(signature);
             }
         }
     }
@@ -1209,34 +1221,7 @@ fn extract_jersey_signature(
     x2: f32,
     y2: f32,
 ) -> Option<ColorSignature> {
-    let width = image.width() as i32;
-    let height = image.height() as i32;
-    let left = x1.floor() as i32;
-    let right = x2.ceil() as i32;
-    let top = y1.floor() as i32;
-    let bottom = y2.ceil() as i32;
-    if right <= left || bottom <= top {
-        return None;
-    }
-
-    let jersey_top = top + ((bottom - top) as f32 * 0.18) as i32;
-    let jersey_bottom = top + ((bottom - top) as f32 * 0.52) as i32;
-    let jersey_left = left + ((right - left) as f32 * 0.18) as i32;
-    let jersey_right = right - ((right - left) as f32 * 0.18) as i32;
-
-    let mut pixels = Vec::new();
-    for y in jersey_top.max(0)..jersey_bottom.min(height) {
-        for x in jersey_left.max(0)..jersey_right.min(width) {
-            let pixel = image.get_pixel(x as u32, y as u32).0;
-            pixels.push((
-                pixel[0] as f32 / 255.0,
-                pixel[1] as f32 / 255.0,
-                pixel[2] as f32 / 255.0,
-            ));
-        }
-    }
-
-    average_jersey_rgb(&pixels).map(|(r, g, b, saturation)| ColorSignature {
+    jersey_rgb_from_image(image, x1, y1, x2, y2).map(|(r, g, b, saturation)| ColorSignature {
         r,
         g,
         b,
@@ -1492,5 +1477,63 @@ mod tests {
             sig.g,
             sig.b
         );
+    }
+
+    #[test]
+    fn a_short_track_between_global_sample_frames_still_gets_a_jersey() {
+        use crate::detection::BBox;
+        use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
+        use crate::video_processor::VideoFrame;
+
+        let mut image = RgbImage::from_pixel(40, 80, image::Rgb([50, 140, 35]));
+        for y in 18..36 {
+            for x in 12..28 {
+                image.put_pixel(x, y, image::Rgb([220, 25, 30]));
+            }
+        }
+        let frames: Vec<VideoFrame> = (0..40)
+            .map(|index| VideoFrame {
+                index,
+                timestamp_secs: index as f64 / 25.0,
+                image: image.clone(),
+            })
+            .collect();
+        let player = TrackedObject {
+            track_id: 7,
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 40.0,
+                y2: 80.0,
+            },
+            confidence: 0.9,
+            class_id: 0,
+            class_name: "Player".into(),
+            age: 2,
+            time_since_update: 0,
+            velocity: (0.0, 0.0),
+        };
+        let frame_tracks = (0..40)
+            .map(|index| FrameTracks {
+                frame_index: index,
+                timestamp_secs: index as f64 / 25.0,
+                tracks: if index == 1 {
+                    vec![player.clone()]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        let tracking = TrackingResult {
+            frame_tracks,
+            track_classes: HashMap::new(),
+            total_tracks: 1,
+        };
+
+        let signatures = collect_track_color_signatures(&tracking, &frames);
+        let colours = signatures
+            .get(&7)
+            .expect("a one-frame track between the old sample stride must still be read");
+        assert!(colours[0].r > 0.6, "r={}", colours[0].r);
     }
 }
