@@ -1,13 +1,24 @@
 // tracker/bytetrack.rs — Simplified ByteTrack implementation
 // Uses IoU-based matching with a Kalman-style velocity model
 
-use super::{FrameTracks, TrackedObject, TrackingResult};
+use super::{FrameTracks, JerseyColour, TrackedObject, TrackingResult};
 use crate::detection::config::{
     DEFAULT_BALL_CONF_THRESHOLD, DEFAULT_CONF_THRESHOLD, DEFAULT_LOW_CONF_THRESHOLD,
 };
-use crate::detection::{BBox, Detection, FrameDetections, COCO_SPORTS_BALL};
+use crate::detection::{is_person_class, BBox, Detection, FrameDetections, COCO_SPORTS_BALL};
 use log::info;
 use std::collections::HashMap;
+
+/// Confirmed players stay matchable for this many missed frames (about 1.8 s at 25 fps).
+const PERSON_MAX_LOST: u32 = 45;
+/// Velocity is applied for this many missed frames, then the box stays put.
+const PERSON_COAST_FRAMES: u32 = 6;
+/// A detection that never repeats is dropped after this many missed frames.
+const UNCONFIRMED_MAX_LOST: u32 = 2;
+/// Fragments of one player can be joined across a gap of this many frames after the track has expired.
+const STITCH_MAX_GAP: usize = 50;
+/// Lab distance that still counts as the same shirt. A second kit is much farther.
+const COLOUR_MISMATCH: f32 = 34.0;
 
 /// Internal track state
 #[derive(Debug, Clone)]
@@ -21,29 +32,39 @@ struct TrackState {
     age: u32,
     time_since_update: u32,
     hits: u32, // total matched detections
+    /// Running torso colour. `None` until a usable crop is seen.
+    colour: Option<Lab>,
 }
 
 impl TrackState {
-    /// Predict next position using constant velocity model
+    /// Predict next position using constant velocity model.
+    ///
+    /// The ball always coasts, which is what the short-gap ball match depends on.
+    /// A person coasts for a few frames and then holds still, so a long occlusion
+    /// does not fling the box across the pitch.
     fn predict(&mut self) {
-        let cx = (self.bbox.x1 + self.bbox.x2) / 2.0 + self.velocity.0;
-        let cy = (self.bbox.y1 + self.bbox.y2) / 2.0 + self.velocity.1;
-        let w = self.bbox.width();
-        let h = self.bbox.height();
+        let moving =
+            self.class_id == COCO_SPORTS_BALL || self.time_since_update < PERSON_COAST_FRAMES;
+        if moving {
+            let cx = (self.bbox.x1 + self.bbox.x2) / 2.0 + self.velocity.0;
+            let cy = (self.bbox.y1 + self.bbox.y2) / 2.0 + self.velocity.1;
+            let w = self.bbox.width();
+            let h = self.bbox.height();
 
-        self.bbox = BBox {
-            x1: cx - w / 2.0,
-            y1: cy - h / 2.0,
-            x2: cx + w / 2.0,
-            y2: cy + h / 2.0,
-        };
+            self.bbox = BBox {
+                x1: cx - w / 2.0,
+                y1: cy - h / 2.0,
+                x2: cx + w / 2.0,
+                y2: cy + h / 2.0,
+            };
+        }
 
         self.age += 1;
         self.time_since_update += 1;
     }
 
     /// Update track with matched detection
-    fn update(&mut self, det: &Detection) {
+    fn update(&mut self, det: &Detection, colour: Option<Lab>) {
         // Smooth velocity update (exponential moving average)
         let old_cx = (self.bbox.x1 + self.bbox.x2) / 2.0;
         let old_cy = (self.bbox.y1 + self.bbox.y2) / 2.0;
@@ -56,8 +77,18 @@ impl TrackState {
 
         self.bbox = det.bbox;
         self.confidence = det.confidence;
+        self.class_id = det.class_id;
+        self.class_name = det.class_name.clone();
         self.time_since_update = 0;
         self.hits += 1;
+        if let Some(next) = colour {
+            self.colour = Some(match self.colour {
+                // One occluded crop should not drag a settled shirt toward the other team.
+                Some(prev) if prev.dist(next) > 40.0 && self.hits >= 4 => prev,
+                Some(prev) => blend_lab(prev, next, 0.35),
+                None => next,
+            });
+        }
     }
 
     fn to_tracked_object(&self) -> TrackedObject {
@@ -122,40 +153,73 @@ impl ByteTracker {
 
     /// Process a single frame of detections, returns tracked objects
     pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedObject> {
+        self.update_coloured(detections, &[])
+    }
+
+    /// Same as [`Self::update`], with one optional torso colour per detection.
+    ///
+    /// Colours line up with `detections`. A missing or `None` entry is ignored,
+    /// and the match falls back to position.
+    pub fn update_coloured(
+        &mut self,
+        detections: &[Detection],
+        colours: &[Option<JerseyColour>],
+    ) -> Vec<TrackedObject> {
         for track in &mut self.tracks {
             track.predict();
         }
 
+        let labs: Vec<Option<Lab>> = (0..detections.len())
+            .map(|index| {
+                colours
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(lab_from_jersey)
+            })
+            .collect();
         let track_indices: Vec<usize> = (0..self.tracks.len()).collect();
         let birth_indices: Vec<usize> = (0..detections.len())
             .filter(|&index| self.can_birth(&detections[index]))
             .collect();
 
         let (matches, unmatched_tracks, unmatched_births) =
-            self.match_groups(&track_indices, &birth_indices, detections);
+            self.match_groups(&track_indices, &birth_indices, detections, &labs);
         for (track_idx, det_idx) in matches {
-            self.tracks[track_idx].update(&detections[det_idx]);
+            self.tracks[track_idx].update(&detections[det_idx], labs[det_idx]);
         }
 
         // Second pass: one detection can continue only one unmatched track.
         let low_indices: Vec<usize> = (0..detections.len())
             .filter(|&index| self.is_low_conf(&detections[index]))
             .collect();
-        let (low_matches, _, _) = self.match_groups(&unmatched_tracks, &low_indices, detections);
+        let (low_matches, _, _) =
+            self.match_groups(&unmatched_tracks, &low_indices, detections, &labs);
         for (track_idx, det_idx) in low_matches {
-            self.tracks[track_idx].update(&detections[det_idx]);
+            self.tracks[track_idx].update(&detections[det_idx], labs[det_idx]);
         }
 
         for det_idx in unmatched_births {
-            self.spawn(&detections[det_idx]);
+            self.spawn(&detections[det_idx], labs[det_idx]);
         }
 
-        self.tracks.retain(|t| t.time_since_update <= self.max_age);
+        let ball_class = self.ball_class_id;
+        let max_age = self.max_age;
+        let min_hits = self.min_hits;
+        self.tracks.retain(|track| {
+            if track.class_id == ball_class {
+                track.time_since_update <= max_age
+            } else if track.hits < min_hits {
+                track.time_since_update <= UNCONFIRMED_MAX_LOST
+            } else {
+                track.time_since_update <= PERSON_MAX_LOST
+            }
+        });
 
         self.tracks
             .iter()
-            .filter(|t| self.emit_track(t))
-            .map(|t| t.to_tracked_object())
+            .filter(|track| self.emit_track(track))
+            .map(|track| track.to_tracked_object())
             .collect()
     }
 
@@ -170,7 +234,10 @@ impl ByteTracker {
         if track.class_id == self.ball_class_id {
             return track.time_since_update == 0;
         }
-        track.hits >= self.min_hits || track.time_since_update == 0
+        // People are drawn only on a real detection, and only after the box has
+        // been seen enough times. A one-frame false detection never becomes an id.
+        // The lost track is still kept internally so it can be matched later.
+        track.hits >= self.min_hits && track.time_since_update == 0
     }
 
     fn can_birth(&self, det: &Detection) -> bool {
@@ -192,7 +259,10 @@ impl ByteTracker {
             && det.confidence < self.high_conf_threshold
     }
 
-    fn spawn(&mut self, det: &Detection) {
+    fn spawn(&mut self, det: &Detection, colour: Option<Lab>) {
+        if self.suppressed_duplicate(det) {
+            return;
+        }
         self.tracks.push(TrackState {
             id: self.next_id,
             bbox: det.bbox,
@@ -203,8 +273,21 @@ impl ByteTracker {
             age: 1,
             time_since_update: 0,
             hits: 1,
+            colour,
         });
         self.next_id += 1;
+    }
+
+    /// A second box on someone we already matched this frame is not a new player.
+    fn suppressed_duplicate(&self, det: &Detection) -> bool {
+        if !is_person_class(det.class_id) {
+            return false;
+        }
+        self.tracks.iter().any(|track| {
+            is_person_class(track.class_id)
+                && track.time_since_update == 0
+                && track.bbox.iou(&det.bbox) >= 0.4
+        })
     }
 
     /// Greedy one-to-one match. Players use IoU. The ball also accepts a nearby center,
@@ -214,11 +297,13 @@ impl ByteTracker {
         track_indices: &[usize],
         det_indices: &[usize],
         detections: &[Detection],
+        labs: &[Option<Lab>],
     ) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
         for &track_idx in track_indices {
             for &det_idx in det_indices {
-                if let Some(score) = self.pair_score(track_idx, &detections[det_idx]) {
+                let colour = labs.get(det_idx).copied().flatten();
+                if let Some(score) = self.pair_score(track_idx, &detections[det_idx], colour) {
                     pairs.push((track_idx, det_idx, score));
                 }
             }
@@ -250,13 +335,19 @@ impl ByteTracker {
         (matches, unmatched_tracks, unmatched_dets)
     }
 
-    fn pair_score(&self, track_idx: usize, det: &Detection) -> Option<f32> {
+    fn pair_score(&self, track_idx: usize, det: &Detection, colour: Option<Lab>) -> Option<f32> {
         let track = &self.tracks[track_idx];
-        if track.class_id != det.class_id || !track.bbox.is_finite() || !det.bbox.is_finite() {
+        if !compatible_class(track.class_id, det.class_id)
+            || !track.bbox.is_finite()
+            || !det.bbox.is_finite()
+        {
             return None;
         }
         let iou = track.bbox.iou(&det.bbox);
-        if track.class_id == self.ball_class_id {
+        if track.class_id == self.ball_class_id || det.class_id == self.ball_class_id {
+            if track.class_id != det.class_id {
+                return None;
+            }
             let dist = center_dist(&track.bbox, &det.bbox);
             let radius = self.ball_search_radius(track);
             let within_short_gap = track.time_since_update <= self.ball_max_gap && dist <= radius;
@@ -266,7 +357,29 @@ impl ByteTracker {
             }
             return None;
         }
-        (iou > self.iou_threshold).then_some(iou)
+
+        let dist = center_dist(&track.bbox, &det.bbox);
+        let gate = person_gate(track);
+        if iou <= self.iou_threshold && dist > gate {
+            return None;
+        }
+        let closeness = 1.0 - (dist / gate.max(1.0)).min(1.0);
+        let mut score = iou * 3.0 + closeness;
+        if iou > self.iou_threshold {
+            score += 1.0;
+        }
+        if let (Some(track_lab), Some(det_lab)) = (track.colour, colour) {
+            let colour_dist = track_lab.dist(det_lab);
+            if colour_dist <= COLOUR_MISMATCH {
+                score += 3.0 * (1.0 - colour_dist / COLOUR_MISMATCH);
+            } else if track.time_since_update >= 2 {
+                // Large enough that a farther player in the same shirt wins over
+                // a nearer player in the other shirt, including when the boxes overlap.
+                // A high-IoU match with nobody else around still scores above zero.
+                score -= 3.5;
+            }
+        }
+        (score > 0.0).then_some(score)
     }
 
     fn ball_search_radius(&self, track: &TrackState) -> f32 {
@@ -279,18 +392,43 @@ impl ByteTracker {
 
     /// Run tracking on all frame detections
     pub fn track_all(&mut self, frame_detections: &[FrameDetections]) -> TrackingResult {
+        self.track_all_coloured(frame_detections, &[])
+    }
+
+    /// Track every frame, then join broken fragments of the same person.
+    ///
+    /// `colours[frame][detection]` matches `frame_detections`. The ball path is
+    /// unchanged: a ball is emitted only on a real detection, and a short hole
+    /// is filled with a straight line between sightings.
+    pub fn track_all_coloured(
+        &mut self,
+        frame_detections: &[FrameDetections],
+        colours: &[Vec<Option<JerseyColour>>],
+    ) -> TrackingResult {
         info!("Running tracker on {} frames...", frame_detections.len());
 
         let mut frame_tracks = Vec::with_capacity(frame_detections.len());
-        let mut track_classes: HashMap<u32, String> = HashMap::new();
+        let mut sightings = Vec::new();
 
-        for fd in frame_detections {
-            let tracks = self.update(&fd.detections);
-
-            for t in &tracks {
-                track_classes
-                    .entry(t.track_id)
-                    .or_insert_with(|| t.class_name.clone());
+        for (slot, fd) in frame_detections.iter().enumerate() {
+            let frame_colours = colours.get(slot).map(Vec::as_slice).unwrap_or(&[]);
+            let tracks = self.update_coloured(&fd.detections, frame_colours);
+            let colour_of: HashMap<u32, Option<Lab>> = self
+                .tracks
+                .iter()
+                .filter(|track| is_person_class(track.class_id))
+                .map(|track| (track.id, track.colour))
+                .collect();
+            for track in &tracks {
+                if is_person_class(track.class_id) && track.time_since_update == 0 {
+                    sightings.push(Sighting {
+                        id: track.track_id,
+                        slot,
+                        bbox: track.bbox,
+                        colour: colour_of.get(&track.track_id).copied().flatten(),
+                        velocity: track.velocity,
+                    });
+                }
             }
 
             frame_tracks.push(FrameTracks {
@@ -301,8 +439,26 @@ impl ByteTracker {
         }
 
         self.interpolate_ball_gaps(&mut frame_tracks);
+        let id_map = stitch_person_ids(&sightings);
+        if !id_map.is_empty() {
+            for frame in &mut frame_tracks {
+                for track in &mut frame.tracks {
+                    if let Some(survivor) = id_map.get(&track.track_id) {
+                        track.track_id = *survivor;
+                    }
+                }
+            }
+        }
 
-        let total_tracks = self.next_id - 1;
+        let mut track_classes: HashMap<u32, String> = HashMap::new();
+        for frame in &frame_tracks {
+            for track in &frame.tracks {
+                track_classes
+                    .entry(track.track_id)
+                    .or_insert_with(|| track.class_name.clone());
+            }
+        }
+        let total_tracks = track_classes.len() as u32;
         info!("Tracking complete: {} unique tracks", total_tracks);
 
         TrackingResult {
@@ -364,6 +520,258 @@ impl ByteTracker {
     }
 }
 
+fn compatible_class(track_class: u32, det_class: u32) -> bool {
+    track_class == det_class || (is_person_class(track_class) && is_person_class(det_class))
+}
+
+fn person_gate(track: &TrackState) -> f32 {
+    let height = track.bbox.height().abs().max(8.0);
+    let speed = (track.velocity.0 * track.velocity.0 + track.velocity.1 * track.velocity.1).sqrt();
+    let gap = track.time_since_update.max(1) as f32;
+    if gap <= 1.0 {
+        height * 0.55 + speed
+    } else {
+        height * 0.85 + speed * gap.min(PERSON_COAST_FRAMES as f32) + 8.0 * (gap - 1.0).min(14.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Lab {
+    l: f32,
+    a: f32,
+    b: f32,
+}
+
+impl Lab {
+    fn dist(self, other: Self) -> f32 {
+        let dl = self.l - other.l;
+        let da = self.a - other.a;
+        let db = self.b - other.b;
+        (dl * dl + da * da + db * db).sqrt()
+    }
+}
+
+fn blend_lab(prev: Lab, next: Lab, alpha: f32) -> Lab {
+    Lab {
+        l: prev.l * (1.0 - alpha) + next.l * alpha,
+        a: prev.a * (1.0 - alpha) + next.a * alpha,
+        b: prev.b * (1.0 - alpha) + next.b * alpha,
+    }
+}
+
+fn lab_from_jersey(colour: JerseyColour) -> Option<Lab> {
+    if !colour.r.is_finite() || !colour.g.is_finite() || !colour.b.is_finite() {
+        return None;
+    }
+    Some(rgb_to_lab(colour.r, colour.g, colour.b))
+}
+
+struct Sighting {
+    id: u32,
+    slot: usize,
+    bbox: BBox,
+    colour: Option<Lab>,
+    velocity: (f32, f32),
+}
+
+struct Span {
+    id: u32,
+    start: usize,
+    end: usize,
+    start_bbox: BBox,
+    end_bbox: BBox,
+    colour: Option<Lab>,
+    velocity: (f32, f32),
+}
+
+/// Join person tracks that died and were reborn a moment later as the same player.
+fn stitch_person_ids(sightings: &[Sighting]) -> HashMap<u32, u32> {
+    let mut grouped: HashMap<u32, Vec<&Sighting>> = HashMap::new();
+    for sighting in sightings {
+        grouped.entry(sighting.id).or_default().push(sighting);
+    }
+    let mut spans = Vec::new();
+    for (id, mut hits) in grouped {
+        hits.sort_by_key(|hit| hit.slot);
+        let Some(first) = hits.first() else {
+            continue;
+        };
+        let Some(last) = hits.last() else {
+            continue;
+        };
+        let coloured: Vec<Lab> = hits.iter().filter_map(|hit| hit.colour).collect();
+        spans.push(Span {
+            id,
+            start: first.slot,
+            end: last.slot,
+            start_bbox: first.bbox,
+            end_bbox: last.bbox,
+            colour: mean_lab(&coloured),
+            velocity: last.velocity,
+        });
+    }
+    if spans.len() < 2 {
+        return HashMap::new();
+    }
+
+    let mut links = Vec::new();
+    for (left, a) in spans.iter().enumerate() {
+        for (right, b) in spans.iter().enumerate() {
+            if left == right || b.start <= a.end {
+                continue;
+            }
+            let gap = b.start - a.end - 1;
+            if gap > STITCH_MAX_GAP {
+                continue;
+            }
+            let steps = (gap as f32).min(PERSON_COAST_FRAMES as f32);
+            let predicted = BBox {
+                x1: a.end_bbox.x1 + a.velocity.0 * steps,
+                y1: a.end_bbox.y1 + a.velocity.1 * steps,
+                x2: a.end_bbox.x2 + a.velocity.0 * steps,
+                y2: a.end_bbox.y2 + a.velocity.1 * steps,
+            };
+            let dist = center_dist(&predicted, &b.start_bbox);
+            let height = a.end_bbox.height().abs().max(8.0);
+            let speed = (a.velocity.0 * a.velocity.0 + a.velocity.1 * a.velocity.1).sqrt();
+            let (allowed, colour_cost) = match (a.colour, b.colour) {
+                (Some(left_lab), Some(right_lab)) => {
+                    let colour_dist = left_lab.dist(right_lab);
+                    if colour_dist > COLOUR_MISMATCH {
+                        continue;
+                    }
+                    let gate = height * 1.05 + speed * steps + 8.0 * (gap as f32).min(18.0);
+                    (dist <= gate, colour_dist)
+                }
+                _ if gap <= 8 => {
+                    let gate = height * 0.45 + speed * steps;
+                    (dist <= gate, 0.0)
+                }
+                _ => continue,
+            };
+            if !allowed {
+                continue;
+            }
+            links.push((dist + colour_cost, left, right));
+        }
+    }
+    links.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut parent: Vec<usize> = (0..spans.len()).collect();
+    for (_, left, right) in links {
+        let root_left = find(&mut parent, left);
+        let root_right = find(&mut parent, right);
+        if root_left == root_right {
+            continue;
+        }
+        let left_range = component_range(&parent, &spans, root_left);
+        let right_range = component_range(&parent, &spans, root_right);
+        if ranges_overlap(left_range, right_range) {
+            continue;
+        }
+        parent[root_right] = root_left;
+    }
+
+    let mut best: HashMap<usize, (usize, u32)> = HashMap::new();
+    for (index, span) in spans.iter().enumerate() {
+        let root = find(&mut parent, index);
+        best.entry(root)
+            .and_modify(|current| {
+                if (span.start, span.id) < *current {
+                    *current = (span.start, span.id);
+                }
+            })
+            .or_insert((span.start, span.id));
+    }
+    let mut map = HashMap::new();
+    for (index, span) in spans.iter().enumerate() {
+        let root = find(&mut parent, index);
+        let survivor = best[&root].1;
+        if span.id != survivor {
+            map.insert(span.id, survivor);
+        }
+    }
+    map
+}
+
+fn component_range(parent: &[usize], spans: &[Span], root: usize) -> (usize, usize) {
+    let mut start = usize::MAX;
+    let mut end = 0usize;
+    for (index, span) in spans.iter().enumerate() {
+        if find_const(parent, index) == root {
+            start = start.min(span.start);
+            end = end.max(span.end);
+        }
+    }
+    (start, end)
+}
+
+fn ranges_overlap(left: (usize, usize), right: (usize, usize)) -> bool {
+    left.0 <= right.1 && right.0 <= left.1
+}
+
+fn find(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn find_const(parent: &[usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        index = parent[index];
+    }
+    index
+}
+
+fn mean_lab(labs: &[Lab]) -> Option<Lab> {
+    if labs.is_empty() {
+        return None;
+    }
+    let scale = 1.0 / labs.len() as f32;
+    Some(Lab {
+        l: labs.iter().map(|lab| lab.l).sum::<f32>() * scale,
+        a: labs.iter().map(|lab| lab.a).sum::<f32>() * scale,
+        b: labs.iter().map(|lab| lab.b).sum::<f32>() * scale,
+    })
+}
+
+fn rgb_to_lab(r: f32, g: f32, b: f32) -> Lab {
+    let r = srgb_to_linear(r);
+    let g = srgb_to_linear(g);
+    let b = srgb_to_linear(b);
+    let x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.0721750;
+    let z = (r * 0.0193339 + g * 0.119_192 + b * 0.9503041) / 1.08883;
+    let fx = lab_pivot(x);
+    let fy = lab_pivot(y);
+    let fz = lab_pivot(z);
+    Lab {
+        l: 116.0 * fy - 16.0,
+        a: 500.0 * (fx - fy),
+        b: 200.0 * (fy - fz),
+    }
+}
+
+fn srgb_to_linear(channel: f32) -> f32 {
+    let channel = channel.clamp(0.0, 1.0);
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn lab_pivot(t: f32) -> f32 {
+    let delta = 6.0 / 29.0;
+    if t > delta * delta * delta {
+        t.powf(1.0 / 3.0)
+    } else {
+        t / (3.0 * delta * delta) + 4.0 / 29.0
+    }
+}
+
 fn center_dist(a: &BBox, b: &BBox) -> f32 {
     let (ax, ay) = a.center();
     let (bx, by) = b.center();
@@ -390,7 +798,9 @@ impl Default for ByteTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detection::config::CLASS_GOALKEEPER;
     use crate::detection::{BBox, Detection, FrameDetections, COCO_PERSON, COCO_SPORTS_BALL};
+    use crate::tracker::JerseyColour;
 
     fn detection(class_id: u32, class_name: &str, confidence: f32, bbox: BBox) -> Detection {
         Detection {
@@ -436,34 +846,241 @@ mod tests {
             .unwrap_or_else(|| panic!("expected a ball track in frame {}", frame.frame_index))
     }
 
+    fn body(x: f32, y: f32) -> BBox {
+        BBox {
+            x1: x,
+            y1: y,
+            x2: x + 40.0,
+            y2: y + 100.0,
+        }
+    }
+
+    fn red() -> JerseyColour {
+        JerseyColour {
+            r: 0.86,
+            g: 0.07,
+            b: 0.09,
+        }
+    }
+
+    fn blue() -> JerseyColour {
+        JerseyColour {
+            r: 0.07,
+            g: 0.16,
+            b: 0.82,
+        }
+    }
+
+    fn player_ids(frame: &FrameTracks) -> Vec<u32> {
+        frame
+            .tracks
+            .iter()
+            .filter(|track| is_person_class(track.class_id))
+            .map(|track| track.track_id)
+            .collect()
+    }
+
     #[test]
     fn mid_confidence_player_starts_a_track() {
         let mut tracker = ByteTracker::new();
-        let tracks = tracker.update(&[player(
-            0.42,
-            BBox {
-                x1: 10.0,
-                y1: 10.0,
-                x2: 50.0,
-                y2: 90.0,
-            },
-        )]);
+        let hidden = tracker.update(&[player(0.42, body(10.0, 10.0))]);
+        assert!(
+            hidden.is_empty(),
+            "one mid-confidence box is not yet a confirmed track"
+        );
+        assert!(tracker.update(&[player(0.43, body(12.0, 10.0))]).is_empty());
+        let tracks = tracker.update(&[player(0.44, body(14.0, 10.0))]);
 
         assert_eq!(tracks.len(), 1, "a 0.42 detection should birth a track");
         assert_eq!(tracks[0].track_id, 1);
-        assert!((tracks[0].confidence - 0.42).abs() < 1e-4);
+        assert!((tracks[0].confidence - 0.44).abs() < 1e-4);
 
-        let again = tracker.update(&[player(
-            0.44,
-            BBox {
-                x1: 12.0,
-                y1: 12.0,
-                x2: 52.0,
-                y2: 92.0,
-            },
-        )]);
+        let again = tracker.update(&[player(0.44, body(16.0, 12.0))]);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].track_id, 1, "the same player should keep one id");
+    }
+
+    #[test]
+    fn a_single_frame_player_does_not_become_a_track() {
+        let mut tracker = ByteTracker::with_params(18, 3, 0.25);
+        assert!(tracker.update(&[player(0.95, body(10.0, 10.0))]).is_empty());
+        assert!(tracker.update(&[]).is_empty());
+        assert!(tracker.update(&[]).is_empty());
+        let result = tracker.track_all(&[frame(0, vec![player(0.95, body(400.0, 10.0))])]);
+        assert!(
+            result.frame_tracks[0].tracks.is_empty(),
+            "a fresh one-frame box must not be emitted"
+        );
+    }
+
+    #[test]
+    fn a_second_box_on_the_same_player_does_not_start_an_id() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let first = tracker.update(&[player(0.9, body(100.0, 40.0))]);
+        assert_eq!(first.len(), 1);
+        let second = tracker.update(&[
+            player(0.9, body(102.0, 40.0)),
+            player(0.88, body(108.0, 48.0)),
+        ]);
+        assert_eq!(
+            second.len(),
+            1,
+            "two boxes on one player, ids {:?}",
+            player_ids_of(&second)
+        );
+        assert_eq!(second[0].track_id, first[0].track_id);
+    }
+
+    fn player_ids_of(tracks: &[TrackedObject]) -> Vec<u32> {
+        tracks.iter().map(|track| track.track_id).collect()
+    }
+
+    #[test]
+    fn a_lost_player_keeps_their_id_when_the_box_no_longer_overlaps() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = vec![frame(0, vec![player(0.9, body(100.0, 80.0))])];
+        for index in 1..=20 {
+            frames.push(frame(index, vec![]));
+        }
+        frames.push(frame(21, vec![player(0.9, body(150.0, 80.0))]));
+
+        let result = tracker.track_all(&frames);
+        let first = player_ids(&result.frame_tracks[0]);
+        let last = player_ids(&result.frame_tracks[21]);
+        assert_eq!(
+            first, last,
+            "reappearance should keep id {first:?}, got {last:?}"
+        );
+        assert_eq!(first, vec![1]);
+    }
+
+    #[test]
+    fn jersey_colour_beats_a_nearer_player_in_the_other_shirt() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        for index in 0..3 {
+            let shift = index as f32;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(80.0 + shift, 50.0)),
+                    player(0.9, body(180.0 + shift, 50.0)),
+                ],
+            ));
+            colours.push(vec![Some(red()), Some(blue())]);
+        }
+        for index in 3..=10 {
+            frames.push(frame(index, vec![]));
+            colours.push(vec![]);
+        }
+        frames.push(frame(
+            11,
+            vec![
+                player(0.9, body(180.0, 50.0)),
+                player(0.9, body(80.0, 50.0)),
+            ],
+        ));
+        colours.push(vec![Some(red()), Some(blue())]);
+
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let start = &result.frame_tracks[0];
+        let end = &result.frame_tracks[11];
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - x).abs() < 30.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        assert_eq!(id_at(start, 100.0), 1, "left player starts as id 1");
+        assert_eq!(id_at(start, 200.0), 2, "right player starts as id 2");
+        assert_eq!(
+            id_at(end, 200.0),
+            1,
+            "the red shirt on the right should still be id 1, frame={:?}",
+            end.tracks
+                .iter()
+                .map(|track| (track.track_id, track.bbox.center()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            id_at(end, 100.0),
+            2,
+            "the blue shirt on the left should still be id 2"
+        );
+    }
+
+    #[test]
+    fn same_jersey_fragments_are_stitched_after_the_track_expires() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let (frames, colours) = fragment_clip(red());
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let ids: std::collections::HashSet<u32> = result
+            .frame_tracks
+            .iter()
+            .flat_map(|frame| frame.tracks.iter())
+            .map(|track| track.track_id)
+            .collect();
+        assert_eq!(
+            ids.len(),
+            1,
+            "one player should survive the gap, ids {ids:?}"
+        );
+    }
+
+    #[test]
+    fn a_different_jersey_across_a_long_gap_stays_a_new_track() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let (frames, colours) = fragment_clip(blue());
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let ids: std::collections::HashSet<u32> = result
+            .frame_tracks
+            .iter()
+            .flat_map(|frame| frame.tracks.iter())
+            .filter(|track| is_person_class(track.class_id))
+            .map(|track| track.track_id)
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "a different shirt after the gap is a different player, ids {ids:?}"
+        );
+    }
+
+    fn fragment_clip(
+        later: JerseyColour,
+    ) -> (Vec<FrameDetections>, Vec<Vec<Option<JerseyColour>>>) {
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        for index in 0..3 {
+            frames.push(frame(index, vec![player(0.9, body(100.0, 80.0))]));
+            colours.push(vec![Some(red())]);
+        }
+        // Long enough that the online track has expired (45 missed frames),
+        // short enough that fragment stitching still considers it.
+        for index in 3..51 {
+            frames.push(frame(index, vec![]));
+            colours.push(vec![]);
+        }
+        for index in 51..54 {
+            frames.push(frame(index, vec![player(0.9, body(130.0, 80.0))]));
+            colours.push(vec![Some(later)]);
+        }
+        (frames, colours)
+    }
+
+    #[test]
+    fn detector_role_flicker_keeps_the_player_id() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let bbox = body(40.0, 30.0);
+        let first = tracker.update(&[player(0.9, bbox)]);
+        let id = first[0].track_id;
+        let second = tracker.update(&[detection(CLASS_GOALKEEPER, "Goalkeeper", 0.9, bbox)]);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].track_id, id);
+        assert_eq!(second[0].class_name, "Goalkeeper");
     }
 
     #[test]

@@ -83,6 +83,14 @@ pub fn is_football_relevant(class_id: u32) -> bool {
     )
 }
 
+/// Player, goalkeeper, and referee. The detector swaps these labels on the same person.
+pub fn is_person_class(class_id: u32) -> bool {
+    matches!(
+        class_id,
+        COCO_PERSON | config::CLASS_REFEREE | config::CLASS_GOALKEEPER
+    )
+}
+
 /// Get display name for the canonical ids stored on a [`Detection`].
 pub fn football_class_name(class_id: u32) -> &'static str {
     match class_id {
