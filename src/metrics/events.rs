@@ -621,6 +621,103 @@ fn team_stats(passes: &[PassEvent], shots: &[ShotEvent]) -> Vec<TeamEventStats> 
     teams
 }
 
+/// One row of the Events tab timeline, in the same words the window shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventsTimelineRow {
+    pub secs: f64,
+    pub frame: u64,
+    pub line: String,
+}
+
+/// The team totals, player totals, and timeline the Events tab draws.
+///
+/// `team_name` is the jersey label (`Red`, `Blue`, …). The window supplies
+/// that from the coach metrics; this function only formats the event data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventsTabText {
+    pub team_lines: Vec<String>,
+    pub player_lines: Vec<String>,
+    pub timeline: Vec<EventsTimelineRow>,
+    pub empty: bool,
+}
+
+pub fn events_tab_text(
+    events: &EventAnalysis,
+    mut team_name: impl FnMut(TeamId) -> String,
+) -> EventsTabText {
+    let team_lines = events
+        .by_team
+        .iter()
+        .map(|stats| {
+            format!(
+                "{}: {}/{} passes ({:.0}% complete) · {} shots",
+                team_name(stats.team),
+                stats.passes.completed,
+                stats.passes.attempted,
+                stats.passes.completion_pct,
+                stats.shots
+            )
+        })
+        .collect();
+    let player_lines = events
+        .by_player
+        .iter()
+        .map(|player| {
+            let team = player
+                .team
+                .map(&mut team_name)
+                .unwrap_or_else(|| "Unassigned".to_string());
+            format!(
+                "#{}  {}  ·  {}/{} passes ({:.0}%)  ·  {} shots",
+                player.track_id,
+                team,
+                player.passes.completed,
+                player.passes.attempted,
+                player.passes.completion_pct,
+                player.shots
+            )
+        })
+        .collect();
+    let mut timeline = Vec::new();
+    for pass in &events.passes {
+        timeline.push(EventsTimelineRow {
+            secs: pass.start_secs,
+            frame: pass.start_frame,
+            line: format!(
+                "{:.1}s   {} pass   #{} → #{}   {:.1}m",
+                pass.start_secs, pass.outcome, pass.passer_id, pass.receiver_id, pass.distance_m
+            ),
+        });
+    }
+    for shot in &events.shots {
+        let shooter = shot
+            .shooter_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "unknown".to_string());
+        let goal = if shot.attacking_right {
+            "right goal"
+        } else {
+            "left goal"
+        };
+        timeline.push(EventsTimelineRow {
+            secs: shot.start_secs,
+            frame: shot.start_frame,
+            line: format!(
+                "{:.1}s   shot   {}   {:.0} m/s   {goal}",
+                shot.start_secs, shooter, shot.speed_mps
+            ),
+        });
+    }
+    timeline.sort_by(|a, b| a.secs.total_cmp(&b.secs).then(a.frame.cmp(&b.frame)));
+    let empty = events.passes.is_empty() && events.shots.is_empty();
+    EventsTabText {
+        team_lines,
+        player_lines,
+        timeline,
+        empty,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,5 +1217,76 @@ mod tests {
         );
         assert!(events.shots.is_empty());
         assert!(events.by_player.iter().all(|player| player.track_id != 2));
+    }
+
+    #[test]
+    fn events_tab_text_matches_the_window_wording() {
+        let mut events = EventAnalysis::empty();
+        events.passes.push(PassEvent {
+            start_frame: 80,
+            end_frame: 95,
+            start_secs: 3.2,
+            end_secs: 3.8,
+            passer_id: 4,
+            receiver_id: 7,
+            passer_team: Some(TeamId::TeamA),
+            receiver_team: Some(TeamId::TeamA),
+            outcome: PassOutcome::Completed,
+            start_pos: Point2D { x: 40.0, y: 30.0 },
+            end_pos: Point2D { x: 52.0, y: 28.0 },
+            distance_m: 12.0,
+        });
+        events.shots.push(ShotEvent {
+            start_frame: 200,
+            end_frame: 210,
+            start_secs: 8.0,
+            end_secs: 8.4,
+            shooter_id: Some(4),
+            team: Some(TeamId::TeamA),
+            start_pos: Point2D { x: 90.0, y: 34.0 },
+            end_pos: Point2D { x: 104.0, y: 34.0 },
+            distance_m: 14.0,
+            speed_mps: 18.4,
+            attacking_right: true,
+        });
+        events.by_team[0].passes.attempted = 1;
+        events.by_team[0].passes.completed = 1;
+        events.by_team[0].passes.completion_pct = 100.0;
+        events.by_team[0].shots = 1;
+        events.by_player.push(PlayerEventStats {
+            track_id: 4,
+            team: Some(TeamId::TeamA),
+            passes: events.by_team[0].passes,
+            shots: 1,
+        });
+
+        let text = events_tab_text(&events, |team| match team {
+            TeamId::TeamA => "Red".to_string(),
+            TeamId::TeamB => "Blue".to_string(),
+        });
+
+        assert!(!text.empty);
+        assert_eq!(
+            text.team_lines,
+            vec![
+                "Red: 1/1 passes (100% complete) · 1 shots".to_string(),
+                "Blue: 0/0 passes (0% complete) · 0 shots".to_string(),
+            ]
+        );
+        assert_eq!(
+            text.player_lines,
+            vec!["#4  Red  ·  1/1 passes (100%)  ·  1 shots".to_string()]
+        );
+        assert_eq!(text.timeline.len(), 2);
+        assert_eq!(
+            text.timeline[0].line,
+            "3.2s   completed pass   #4 → #7   12.0m"
+        );
+        assert_eq!(text.timeline[0].frame, 80);
+        assert_eq!(
+            text.timeline[1].line,
+            "8.0s   shot   #4   18 m/s   right goal"
+        );
+        assert_eq!(text.timeline[1].frame, 200);
     }
 }

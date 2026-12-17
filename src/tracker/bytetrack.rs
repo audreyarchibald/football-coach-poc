@@ -154,9 +154,23 @@ impl ByteTracker {
 
         self.tracks
             .iter()
-            .filter(|t| t.hits >= self.min_hits || t.time_since_update == 0)
+            .filter(|t| self.emit_track(t))
             .map(|t| t.to_tracked_object())
             .collect()
+    }
+
+    /// A confirmed track is shown. A ball is shown only on a real detection.
+    ///
+    /// The velocity prediction used to stay in the output for the whole
+    /// `max_age`. Metrics treated that box as the ball, so a ghost sitting on
+    /// the last nearby player became the start of a pass. Short holes are
+    /// filled afterwards by [`Self::interpolate_ball_gaps`], and only between
+    /// two real sightings.
+    fn emit_track(&self, track: &TrackState) -> bool {
+        if track.class_id == self.ball_class_id {
+            return track.time_since_update == 0;
+        }
+        track.hits >= self.min_hits || track.time_since_update == 0
     }
 
     fn can_birth(&self, det: &Detection) -> bool {
@@ -521,5 +535,41 @@ mod tests {
             "missing frame should sit halfway between sightings, x={x}"
         );
         assert!((y - 200.0).abs() < 1.5, "y={y}");
+    }
+
+    #[test]
+    fn a_long_ball_gap_does_not_keep_a_predicted_box_or_a_second_ball() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = vec![frame(0, vec![ball_at(0.5, 100.0, 200.0)])];
+        for index in 1..13 {
+            frames.push(frame(index, vec![]));
+        }
+        // Close enough to be the same ball, far enough that a stale box and a
+        // new detection used to both be emitted.
+        frames.push(frame(13, vec![ball_at(0.5, 160.0, 210.0)]));
+
+        let result = tracker.track_all(&frames);
+        for frame_tracks in &result.frame_tracks {
+            let balls: Vec<_> = frame_tracks
+                .tracks
+                .iter()
+                .filter(|track| track.class_id == COCO_SPORTS_BALL)
+                .collect();
+            assert!(
+                balls.len() <= 1,
+                "frame {} has {} ball tracks",
+                frame_tracks.frame_index,
+                balls.len()
+            );
+            if (1..13).contains(&frame_tracks.frame_index) {
+                assert!(
+                    balls.is_empty(),
+                    "frame {} kept a predicted ball",
+                    frame_tracks.frame_index
+                );
+            }
+        }
+        assert_eq!(ball_in(&result.frame_tracks[0]).time_since_update, 0);
+        assert_eq!(ball_in(&result.frame_tracks[13]).time_since_update, 0);
     }
 }

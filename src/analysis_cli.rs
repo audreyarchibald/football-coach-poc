@@ -1,0 +1,693 @@
+// analysis_cli.rs — Run the coach analysis without opening the window.
+//
+// `football-coach-poc --analyze --video clip.mp4 --output report.json`
+// decodes the clip (3,000 frames at most, the same cap as Load Video), fits
+// the pitch, and runs the same pipeline as Run Analysis. It prints the Events
+// tab text and can save annotated frames.
+
+use crate::detection::config::{
+    finalize_for_model, load_config_file, resolve_model_path, selection_warning,
+    startup_detector_config, startup_search_dirs, ModelSearch, ProfilePreference,
+};
+use crate::detection::{FrameDetections, COCO_SPORTS_BALL};
+use crate::metrics::coach::{team_label, TeamId, TrackRole};
+use crate::metrics::events::events_tab_text;
+use crate::pitch_awareness::{auto_calibrate_frames, detect_relevant_segments};
+use crate::pitch_mapping::{
+    project_ball, CalibrationBasis, HomographyCalibration, PitchMapper, PITCH_LENGTH, PITCH_WIDTH,
+};
+use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
+use crate::video_processor::{decode_all_frames, VideoFrame};
+use anyhow::{anyhow, Context, Result};
+use image::{Rgb, RgbImage};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const LOAD_FRAME_CAP: u64 = 3000;
+
+pub fn run(args: &[String]) -> Result<()> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", usage());
+        return Ok(());
+    }
+    let video = flag(args, "--video").ok_or_else(|| anyhow!("{}", usage()))?;
+    let output = flag(args, "--output").ok_or_else(|| anyhow!("{}", usage()))?;
+    let max_frames: u64 = flag(args, "--max-frames")
+        .unwrap_or_else(|| LOAD_FRAME_CAP.to_string())
+        .parse()
+        .context("--max-frames must be a positive integer")?;
+    if max_frames == 0 {
+        return Err(anyhow!("--max-frames must be at least 1"));
+    }
+
+    let (config, model_path) = resolve_detector(args)?;
+    let video_path = PathBuf::from(&video);
+    let (info, frames) = decode_all_frames(&video_path, Some(max_frames))?;
+    if frames.is_empty() {
+        return Err(anyhow!("The video decoded to zero frames"));
+    }
+
+    let mut calibration = HomographyCalibration::default();
+    if let Some(auto) = auto_calibrate_frames(&frames) {
+        calibration = auto.calibration;
+    }
+    let trim = detect_relevant_segments(&frames, 10, 0.42, 1.5, 20);
+    let use_trim = !args.iter().any(|arg| arg == "--no-trim");
+
+    let analysis = crate::pipeline::analyse_loaded_frames(
+        &frames,
+        info.fps,
+        &model_path,
+        config,
+        calibration,
+        use_trim,
+        Some(trim),
+        |_| {},
+    )
+    .map_err(|error| anyhow!(error))?;
+
+    crate::export::export_json(
+        Path::new(&output),
+        &video_path.display().to_string(),
+        &analysis.tracking,
+        &analysis.metrics,
+        &analysis.insights,
+    )?;
+
+    print_report(&video_path, &info, frames.len(), &analysis);
+    print_events_tab(&analysis.metrics);
+
+    if let Some(dir) = flag(args, "--annotate") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        save_annotations(&dir, &frames, &analysis)?;
+        println!("annotated_frames: {}", dir.display());
+    }
+    println!("json: {output}");
+    Ok(())
+}
+
+fn resolve_detector(
+    args: &[String],
+) -> Result<(crate::detection::config::DetectorConfig, PathBuf)> {
+    let (mut config, config_dir) = if let Some(path) = flag(args, "--config") {
+        let path = PathBuf::from(path);
+        let config = load_config_file(&path)?;
+        let dir = path.parent().map(Path::to_path_buf);
+        (config, dir)
+    } else {
+        startup_detector_config()
+    };
+    if let Some(profile) = flag(args, "--profile") {
+        config.profile = ProfilePreference::parse(&profile)
+            .ok_or_else(|| anyhow!("--profile must be auto, football, or coco (got {profile})"))?;
+        if flag(args, "--model").is_none() {
+            config.model_path = None;
+        }
+    }
+    if let Some(model) = flag(args, "--model") {
+        config.model_path = Some(PathBuf::from(model));
+    }
+
+    let env_model = std::env::var_os("FOOTBALL_COACH_MODEL").map(PathBuf::from);
+    let explicit_from_env = flag(args, "--model").is_none() && config.model_path.is_none();
+    let explicit = config.model_path.clone().or(env_model);
+    let dirs = startup_search_dirs();
+    let found = resolve_model_path(&ModelSearch {
+        explicit: explicit.as_deref(),
+        explicit_base: if explicit_from_env {
+            None
+        } else {
+            config_dir.as_deref()
+        },
+        search_dirs: &dirs,
+        profile: config.profile,
+    });
+    let Some(model_path) = found else {
+        return Err(anyhow!(
+            "No ONNX model found. Run scripts/fetch_football_model.py, or pass --model path/to/file.onnx.\n{}",
+            usage()
+        ));
+    };
+    let config = finalize_for_model(config, Some(&model_path));
+    if let Some(warning) = selection_warning(config.profile, Some(&model_path)) {
+        eprintln!("{warning}");
+    }
+    Ok((config, model_path))
+}
+
+fn print_report(
+    video: &Path,
+    info: &crate::video_processor::VideoInfo,
+    decoded: usize,
+    analysis: &crate::pipeline::LoadedClipAnalysis,
+) {
+    let metrics = &analysis.metrics;
+    let coach = &metrics.coach_metrics;
+    println!("video: {}", video.display());
+    println!(
+        "source: {}x{} @ {:.3} fps, container {:.2}s",
+        info.width, info.height, info.fps, info.duration_secs
+    );
+    println!("detector: {}", analysis.detector_summary);
+    println!("decoded_frames: {decoded}");
+    println!("pretrim_frames: {}", analysis.pretrim_frames);
+    println!("analysed_frames: {}", analysis.analysed_frames);
+    println!("calibration: {}", analysis.calibration.summary());
+    println!(
+        "calibration_basis: {}",
+        basis_name(analysis.calibration.basis)
+    );
+    println!(
+        "calibration_confidence: {}",
+        analysis
+            .calibration
+            .confidence
+            .map(|value| format!("{value:.3}"))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    println!(
+        "line_landmarks: {}",
+        analysis.calibration.line_correspondences.len()
+    );
+
+    let (ball_frames, ball_boxes, player_boxes, keeper_boxes, referee_boxes) =
+        count_detections(&analysis.detections);
+    println!("ball_detection_frames: {ball_frames}");
+    println!("ball_detection_boxes: {ball_boxes}");
+    println!("player_detection_boxes: {player_boxes}");
+    println!("goalkeeper_detection_boxes: {keeper_boxes}");
+    println!("referee_detection_boxes: {referee_boxes}");
+
+    let ball_track_frames = analysis
+        .tracking
+        .frame_tracks
+        .iter()
+        .filter(|frame| frame.tracks.iter().any(|track| track.class_name == "Ball"))
+        .count();
+    let ball_fresh_frames = analysis
+        .tracking
+        .frame_tracks
+        .iter()
+        .filter(|frame| {
+            frame
+                .tracks
+                .iter()
+                .any(|track| track.class_name == "Ball" && track.time_since_update == 0)
+        })
+        .count();
+    println!("ball_track_frames: {ball_track_frames}");
+    println!("ball_fresh_track_frames: {ball_fresh_frames}");
+
+    let tracks = player_tracks(&analysis.tracking);
+    let max_simultaneous = analysis
+        .tracking
+        .frame_tracks
+        .iter()
+        .map(|frame| {
+            frame
+                .tracks
+                .iter()
+                .filter(|track| track.class_name == "Player")
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    let short_tracks = tracks.iter().filter(|track| track.secs < 1.0).count();
+    let mut lengths: Vec<f64> = tracks.iter().map(|track| track.secs).collect();
+    lengths.sort_by(|a, b| a.total_cmp(b));
+    let median = if lengths.is_empty() {
+        0.0
+    } else {
+        lengths[lengths.len() / 2]
+    };
+    println!("unique_player_tracks: {}", tracks.len());
+    println!("max_simultaneous_players: {max_simultaneous}");
+    println!("player_tracks_under_1s: {short_tracks}");
+    println!("median_player_track_secs: {median:.2}");
+
+    let mut team_a = 0usize;
+    let mut team_b = 0usize;
+    let mut keepers = 0usize;
+    let mut referees = 0usize;
+    let mut other = 0usize;
+    for track in &tracks {
+        match coach.track_roles.get(&track.id) {
+            Some(TrackRole::Team(TeamId::TeamA)) => team_a += 1,
+            Some(TrackRole::Team(TeamId::TeamB)) => team_b += 1,
+            Some(TrackRole::Goalkeeper) => keepers += 1,
+            Some(TrackRole::Referee) => referees += 1,
+            None => other += 1,
+        }
+    }
+    // Detector keepers and referees are not in `tracks` (those are class Player only).
+    let detector_keepers = analysis
+        .tracking
+        .track_classes
+        .values()
+        .filter(|name| *name == "Goalkeeper")
+        .count();
+    let detector_referees = analysis
+        .tracking
+        .track_classes
+        .values()
+        .filter(|name| *name == "Referee")
+        .count();
+    println!(
+        "team_a_tracks: {team_a} ({})",
+        team_label(TeamId::TeamA, coach)
+    );
+    println!(
+        "team_b_tracks: {team_b} ({})",
+        team_label(TeamId::TeamB, coach)
+    );
+    println!("colour_goalkeeper_tracks: {keepers}");
+    println!("colour_referee_tracks: {referees}");
+    println!("unassigned_player_tracks: {other}");
+    println!("goalkeeper_tracks: {detector_keepers}");
+    println!("referee_tracks: {detector_referees}");
+
+    let possession = &metrics.match_analysis.possession;
+    println!(
+        "possession_sampled_secs: {:.2}",
+        possession.total_sampled_secs
+    );
+    for team in &possession.teams {
+        println!(
+            "possession_{}: {} {:.2}s {:.1}%",
+            match team.team {
+                TeamId::TeamA => "a",
+                TeamId::TeamB => "b",
+            },
+            team_label(team.team, coach),
+            team.time_secs,
+            team.share_pct
+        );
+    }
+    println!("presses: {}", metrics.pressing_events.len());
+    let mut zones: HashMap<String, usize> = HashMap::new();
+    for event in &metrics.pressing_events {
+        *zones.entry(event.zone.to_string()).or_insert(0) += 1;
+    }
+    let mut zone_parts: Vec<_> = zones.into_iter().collect();
+    zone_parts.sort();
+    println!(
+        "press_zones: {}",
+        if zone_parts.is_empty() {
+            "none".to_string()
+        } else {
+            zone_parts
+                .iter()
+                .map(|(zone, count)| format!("{zone}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
+    let passes = &metrics.events.passes;
+    let completed = passes
+        .iter()
+        .filter(|pass| pass.outcome == crate::metrics::events::PassOutcome::Completed)
+        .count();
+    let intercepted = passes
+        .iter()
+        .filter(|pass| pass.outcome == crate::metrics::events::PassOutcome::Intercepted)
+        .count();
+    let unknown = passes.len() - completed - intercepted;
+    println!("passes: {}", passes.len());
+    println!("passes_completed: {completed}");
+    println!("passes_intercepted: {intercepted}");
+    println!("passes_unknown: {unknown}");
+    println!("shots: {}", metrics.events.shots.len());
+}
+
+fn print_events_tab(metrics: &crate::metrics::ClipMetrics) {
+    let coach = &metrics.coach_metrics;
+    let text = events_tab_text(&metrics.events, |team| team_label(team, coach));
+    println!("events_tab_empty: {}", text.empty);
+    println!("--- events tab ---");
+    if text.empty {
+        println!("No passes or shots detected in this clip.");
+        return;
+    }
+    println!("Teams");
+    for line in &text.team_lines {
+        println!("{line}");
+    }
+    if !text.player_lines.is_empty() {
+        println!("Players");
+        for line in &text.player_lines {
+            println!("{line}");
+        }
+    }
+    println!("Timeline");
+    for row in &text.timeline {
+        println!("{}", row.line);
+    }
+}
+
+struct PlayerSpan {
+    id: u32,
+    secs: f64,
+}
+
+fn player_tracks(tracking: &TrackingResult) -> Vec<PlayerSpan> {
+    let mut first: HashMap<u32, f64> = HashMap::new();
+    let mut last: HashMap<u32, f64> = HashMap::new();
+    for frame in &tracking.frame_tracks {
+        for track in &frame.tracks {
+            if track.class_name != "Player" {
+                continue;
+            }
+            first.entry(track.track_id).or_insert(frame.timestamp_secs);
+            last.insert(track.track_id, frame.timestamp_secs);
+        }
+    }
+    let mut spans: Vec<_> = first
+        .into_iter()
+        .map(|(id, start)| PlayerSpan {
+            id,
+            secs: (last.get(&id).copied().unwrap_or(start) - start).max(0.0),
+        })
+        .collect();
+    spans.sort_by_key(|span| span.id);
+    spans
+}
+
+fn count_detections(detections: &[FrameDetections]) -> (usize, usize, usize, usize, usize) {
+    let mut ball_frames = 0usize;
+    let mut ball_boxes = 0usize;
+    let mut player_boxes = 0usize;
+    let mut keeper_boxes = 0usize;
+    let mut referee_boxes = 0usize;
+    for frame in detections {
+        let mut saw_ball = false;
+        for detection in &frame.detections {
+            match detection.class_name.as_str() {
+                "Ball" => {
+                    ball_boxes += 1;
+                    saw_ball = true;
+                }
+                "Player" => player_boxes += 1,
+                "Goalkeeper" => keeper_boxes += 1,
+                "Referee" => referee_boxes += 1,
+                _ => {}
+            }
+        }
+        if saw_ball {
+            ball_frames += 1;
+        }
+    }
+    (
+        ball_frames,
+        ball_boxes,
+        player_boxes,
+        keeper_boxes,
+        referee_boxes,
+    )
+}
+
+fn save_annotations(
+    dir: &Path,
+    frames: &[VideoFrame],
+    analysis: &crate::pipeline::LoadedClipAnalysis,
+) -> Result<()> {
+    let by_index = frame_map(frames);
+    for secs in [2.0, 10.0, 18.0, 26.0] {
+        let Some(frame) = nearest_frame(frames, secs) else {
+            continue;
+        };
+        let Some(dets) = analysis
+            .detections
+            .iter()
+            .find(|dets| dets.frame_index == frame.index)
+        else {
+            continue;
+        };
+        let mut image = frame.image.clone();
+        for detection in &dets.detections {
+            stroke_rect(
+                &mut image,
+                detection.bbox.x1,
+                detection.bbox.y1,
+                detection.bbox.x2,
+                detection.bbox.y2,
+                class_color(&detection.class_name),
+                2,
+            );
+        }
+        let path = dir.join(format!("boxes_{secs:.0}s_f{}.png", frame.index));
+        image.save(&path)?;
+    }
+
+    let mut moments: Vec<(String, u64)> = Vec::new();
+    for (index, pass) in analysis.metrics.events.passes.iter().enumerate() {
+        moments.push((format!("pass_{index:02}"), pass.start_frame));
+    }
+    for (index, shot) in analysis.metrics.events.shots.iter().enumerate() {
+        moments.push((format!("shot_{index:02}"), shot.start_frame));
+    }
+    let keep = spread_moments(&moments, 6);
+    for (name, frame_index) in keep {
+        let Some(frame) = by_index.get(&frame_index).copied() else {
+            continue;
+        };
+        let Some(tracks) = analysis
+            .tracking
+            .frame_tracks
+            .iter()
+            .find(|tracks| tracks.frame_index == frame_index)
+        else {
+            continue;
+        };
+        let mut image = frame.image.clone();
+        draw_tracks(
+            &mut image,
+            tracks,
+            &analysis.metrics.coach_metrics.track_roles,
+        );
+        image.save(dir.join(format!("{name}_f{frame_index}.png")))?;
+        let pitch = draw_pitch(
+            &analysis.mapper,
+            tracks,
+            &analysis.metrics.coach_metrics.track_roles,
+        );
+        pitch.save(dir.join(format!("{name}_f{frame_index}_pitch.png")))?;
+    }
+    Ok(())
+}
+
+fn spread_moments(moments: &[(String, u64)], limit: usize) -> Vec<(String, u64)> {
+    if moments.len() <= limit {
+        return moments.to_vec();
+    }
+    let mut kept = Vec::new();
+    let last = moments.len() - 1;
+    for slot in 0..limit {
+        let index = slot * last / (limit - 1);
+        let item = &moments[index];
+        if kept.last().map(|prev: &(String, u64)| prev.1) != Some(item.1) {
+            kept.push(item.clone());
+        }
+    }
+    kept
+}
+
+fn frame_map(frames: &[VideoFrame]) -> HashMap<u64, &VideoFrame> {
+    frames.iter().map(|frame| (frame.index, frame)).collect()
+}
+
+fn nearest_frame(frames: &[VideoFrame], secs: f64) -> Option<&VideoFrame> {
+    frames.iter().min_by(|a, b| {
+        (a.timestamp_secs - secs)
+            .abs()
+            .total_cmp(&(b.timestamp_secs - secs).abs())
+    })
+}
+
+fn draw_tracks(image: &mut RgbImage, tracks: &FrameTracks, roles: &HashMap<u32, TrackRole>) {
+    for track in &tracks.tracks {
+        stroke_rect(
+            image,
+            track.bbox.x1,
+            track.bbox.y1,
+            track.bbox.x2,
+            track.bbox.y2,
+            track_color(track, roles),
+            2,
+        );
+    }
+}
+
+fn draw_pitch(
+    mapper: &PitchMapper,
+    tracks: &FrameTracks,
+    roles: &HashMap<u32, TrackRole>,
+) -> RgbImage {
+    let scale = 6.0;
+    let margin = 16.0;
+    let width = (PITCH_LENGTH * scale + margin * 2.0) as u32;
+    let height = (PITCH_WIDTH * scale + margin * 2.0) as u32;
+    let mut image = RgbImage::from_pixel(width, height, Rgb([24, 92, 42]));
+    let map = |x: f64, y: f64| -> (i32, i32) {
+        ((margin + x * scale) as i32, (margin + y * scale) as i32)
+    };
+    let (x0, y0) = map(0.0, 0.0);
+    let (x1, y1) = map(PITCH_LENGTH, PITCH_WIDTH);
+    stroke_rect(
+        &mut image,
+        x0 as f32,
+        y0 as f32,
+        x1 as f32,
+        y1 as f32,
+        [230, 230, 230],
+        2,
+    );
+    let (hx, _) = map(PITCH_LENGTH / 2.0, 0.0);
+    for y in y0..y1 {
+        if let Some(pixel) = image.get_pixel_mut_checked(hx as u32, y as u32) {
+            *pixel = Rgb([230, 230, 230]);
+        }
+    }
+
+    let players: Vec<(f32, f32, f32, f32)> = tracks
+        .tracks
+        .iter()
+        .filter(|track| track.class_name != "Ball")
+        .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
+        .collect();
+    if let Some(ball) = tracks
+        .tracks
+        .iter()
+        .find(|track| track.class_id == COCO_SPORTS_BALL || track.class_name == "Ball")
+    {
+        let projected = project_ball(
+            mapper,
+            (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
+            &players,
+        );
+        let (x, y) = map(projected.pitch.x, projected.pitch.y);
+        fill_disc(&mut image, x, y, 4, [255, 140, 20]);
+    }
+    for track in &tracks.tracks {
+        if track.class_name == "Ball" {
+            continue;
+        }
+        let point =
+            mapper.bbox_to_pitch(track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2);
+        let (x, y) = map(point.x, point.y);
+        fill_disc(&mut image, x, y, 5, track_color(track, roles));
+    }
+    image
+}
+
+fn track_color(track: &TrackedObject, roles: &HashMap<u32, TrackRole>) -> [u8; 3] {
+    if track.class_name == "Ball" {
+        return [255, 140, 20];
+    }
+    if track.class_name == "Goalkeeper" {
+        return [170, 80, 220];
+    }
+    if track.class_name == "Referee" {
+        return [240, 220, 40];
+    }
+    match roles.get(&track.track_id) {
+        Some(TrackRole::Team(TeamId::TeamA)) => [220, 50, 50],
+        Some(TrackRole::Team(TeamId::TeamB)) => [40, 90, 220],
+        Some(TrackRole::Goalkeeper) => [170, 80, 220],
+        Some(TrackRole::Referee) => [240, 220, 40],
+        None => [230, 230, 230],
+    }
+}
+
+fn class_color(name: &str) -> [u8; 3] {
+    match name {
+        "Ball" => [255, 140, 20],
+        "Goalkeeper" => [170, 80, 220],
+        "Referee" => [240, 220, 40],
+        _ => [40, 220, 80],
+    }
+}
+
+fn stroke_rect(
+    image: &mut RgbImage,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    color: [u8; 3],
+    thickness: i32,
+) {
+    let left = x1.min(x2).round() as i32;
+    let right = x1.max(x2).round() as i32;
+    let top = y1.min(y2).round() as i32;
+    let bottom = y1.max(y2).round() as i32;
+    let rgb = Rgb(color);
+    for t in 0..thickness {
+        hline(image, left, right, top + t, rgb);
+        hline(image, left, right, bottom - t, rgb);
+        vline(image, top, bottom, left + t, rgb);
+        vline(image, top, bottom, right - t, rgb);
+    }
+}
+
+fn hline(image: &mut RgbImage, x0: i32, x1: i32, y: i32, color: Rgb<u8>) {
+    if y < 0 || y as u32 >= image.height() {
+        return;
+    }
+    for x in x0.min(x1)..=x0.max(x1) {
+        if x >= 0 && (x as u32) < image.width() {
+            image.put_pixel(x as u32, y as u32, color);
+        }
+    }
+}
+
+fn vline(image: &mut RgbImage, y0: i32, y1: i32, x: i32, color: Rgb<u8>) {
+    if x < 0 || x as u32 >= image.width() {
+        return;
+    }
+    for y in y0.min(y1)..=y0.max(y1) {
+        if y >= 0 && (y as u32) < image.height() {
+            image.put_pixel(x as u32, y as u32, color);
+        }
+    }
+}
+
+fn fill_disc(image: &mut RgbImage, cx: i32, cy: i32, radius: i32, color: [u8; 3]) {
+    let rgb = Rgb(color);
+    for y in (cy - radius)..=(cy + radius) {
+        for x in (cx - radius)..=(cx + radius) {
+            let dx = x - cx;
+            let dy = y - cy;
+            if dx * dx + dy * dy > radius * radius {
+                continue;
+            }
+            if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height() {
+                image.put_pixel(x as u32, y as u32, rgb);
+            }
+        }
+    }
+}
+
+fn basis_name(basis: CalibrationBasis) -> &'static str {
+    match basis {
+        CalibrationBasis::PitchLines => "pitch_lines",
+        CalibrationBasis::GrassEdges => "grass_edges",
+        CalibrationBasis::ManualLandmarks => "manual",
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
+fn usage() -> &'static str {
+    "\
+Run the full coach analysis without opening a window.
+
+  football-coach-poc --analyze --video CLIP.mp4 --output report.json [--profile auto|football|coco] [--annotate DIR] [--max-frames 3000] [--no-trim]
+
+This is the same path as Run Analysis: auto-trim of tactical wide shots, the pitch fit from load, tracking, possession, pressing, and the Events tab passes and shots. The JSON file is the Export JSON payload. --annotate writes a few frames with boxes and a top-down pitch. The window is not opened."
+}

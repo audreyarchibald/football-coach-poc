@@ -153,7 +153,7 @@ CI on GitHub Actions runs `cargo fmt --check`, `cargo check`, and `cargo test` o
 4. **Run Analysis** — Bottom bar. The button stays disabled until a video and a model are loaded, a pitch calibration or a trim segment exists, and no other background job is running. Settings has a player confidence slider and a lower ball slider. COCO defaults are 0.35 and 0.15. A football model defaults to 0.25 and 0.10.
 5. **Read the tabs** — Right-hand panel, left to right: **Match Plan** (default), **4-View**, **Coach**, **Insights**, **Tracking**, **Heatmaps**, **Pitch View**, **Report**. How to read the main numbers is in [Reading the outputs](#reading-the-outputs).
 6. **Library** — **Store Original** copies the source file into the local library. After analysis, **Save Trim To Library** renders the enabled segments to a trimmed `.mp4`. Loading a file also registers that path (it does not copy it). The library lives under the OS local data directory in `football-coach-poc/` (`library.json`, `originals/`, `trimmed/`). Recent items are listed under Settings, with a **Load** button.
-7. **Export JSON** — Shown after analysis completes. Default name `analysis_report.json`. It contains the video path, tracks, metrics, and insight sentences.
+7. **Export JSON** — Shown after analysis completes. Default name `analysis_report.json`. It contains the video path, tracks, metrics, and insight sentences. The same file can be written without the window: `football-coach-poc --analyze --video clip.mp4 --output report.json --profile football`. That command runs the same analysis as the button, including auto-trim, and prints the Events tab text. `--annotate DIR` saves a few frames. See [docs/football-model.md](docs/football-model.md).
 
 ### Load a URL
 
@@ -232,7 +232,7 @@ football-coach-poc/
     yolov8n.onnx            # Ultralytics YOLOv8n weights (AGPL-3.0)
     football.example.json   # Template. football.onnx itself is not committed
   src/
-    main.rs                 # Entry point
+    main.rs                 # Entry point. `--count` and `--analyze` skip the window
     video_processor/        # FFmpeg decode; frames kept in memory
       mod.rs
       decoder.rs
@@ -242,6 +242,8 @@ football-coach-poc/
       letterbox.rs          # Square input without stretching 16:9
       yolo.rs
       sample_count.rs       # `cargo run -- --count` headless counts
+    pipeline.rs             # Run Analysis steps, shared with `--analyze`
+    analysis_cli.rs         # `--analyze` writes the JSON export without a window
     tracker/                # Multi-object tracking
       mod.rs
       bytetrack.rs
@@ -319,7 +321,7 @@ Live Watch stops after tracking. It does not run pitch metrics.
 - **One camera.** A single broadcast-style angle. Line calibration uses the visible white markings on that view. When those lines are not confident, the homography falls back to the visible grass.
 - **Calibration can be wrong.** A confident line fit uses known pitch marks (halfway line, penalty box, touchlines) and is the one to trust for metres. A low-confidence result is only the grass outline, so distances stay approximate. Tight shots and crowds can leave it unset or skewed. Landmark editing is the override. Third and lane labels then follow that mapping, including a bad one.
 - **Tracking.** Greedy IoU matching and a simple velocity model. A detection at the confidence threshold can start a track, and a low-confidence box is given to only one track. There is no re-identification, so ids swap or break through occlusion.
-- **Ball.** The COCO nano model often misses the ball. The football model is trained on broadcast players and the ball and uses a lower ball threshold, but a ball a few pixels wide is still missed, especially with blur or a tight crop. A straight-line fill covers a gap of a few frames under the same id. Longer gaps still drop possession, pressing, and crosses, which need a ball box. A fixed football graph runs at its export size (800 for the script’s default, or whatever `--imgsz` you passed). 1280 sees smaller objects and is slower on CPU.
+- **Ball.** The COCO nano model often misses the ball. The football model is trained on broadcast players and the ball and uses a lower ball threshold, but a ball a few pixels wide is still missed, especially with blur or a tight crop. A straight-line fill covers a gap of a few frames under the same id, and only between two real detections. A velocity prediction is not left in the output after the last detection, so it cannot sit on a player and count as a touch or the start of a pass. Longer gaps still drop possession, pressing, and crosses, which need a ball box. A fixed football graph runs at its export size (800 for the script’s default, or whatever `--imgsz` you passed). 1280 sees smaller objects and is slower on CPU.
 - **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A ball above a nearby outfield player's hips is treated as airborne: the pitch view puts it at that player's feet, and that frame is not a ground touch. Referees and colour-classified goalkeepers are not carriers. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
 - **Passes and shots.** A pass is the next grounded control after an outfield player releases the ball. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth. The Events tab lists them. A detector referee or goalkeeper, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.

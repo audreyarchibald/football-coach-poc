@@ -3,12 +3,14 @@
 
 #![allow(dead_code)]
 
+mod analysis_cli;
 mod detection;
 mod export;
 mod gui;
 mod library;
 mod live_capture;
 mod metrics;
+mod pipeline;
 mod pitch_awareness;
 mod pitch_mapping;
 mod tactical_insights;
@@ -24,6 +26,10 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--analyze") {
+        ffmpeg_next::init().expect("Failed to initialize ffmpeg");
+        return analysis_cli::run(&args);
+    }
     if args.iter().any(|arg| arg == "--count") {
         ffmpeg_next::init().expect("Failed to initialize ffmpeg");
         return detection::sample_count::run(&args);
