@@ -104,8 +104,14 @@ fn generate_pressing_insights(metrics: &ClipMetrics, insights: &mut Vec<Tactical
     let mut total_intensity: f32 = 0.0;
     let mut high_press_count = 0usize;
 
+    let approximate = metrics.measurements_are_approximate;
     for event in &metrics.pressing_events {
-        *zone_counts.entry(event.zone.to_string()).or_insert(0) += 1;
+        *zone_counts
+            .entry(crate::pitch_mapping::qualify_zone(
+                &event.zone.to_string(),
+                approximate,
+            ))
+            .or_insert(0) += 1;
         total_intensity += event.intensity;
         if event.zone == PitchZone::AttackingThird {
             high_press_count += 1;
@@ -132,11 +138,12 @@ fn generate_pressing_insights(metrics: &ClipMetrics, insights: &mut Vec<Tactical
     }
 
     if high_press_count > 0 {
+        let third = crate::pitch_mapping::qualify_zone("attacking third", approximate);
         insights.push(TacticalInsight {
             category: InsightCategory::Pressing,
             title: "High pressing detected".to_string(),
             description: format!(
-                "Detected {} high-press moments in the attacking third over {:.1}s.",
+                "Detected {} high-press moments in the {third} over {:.1}s.",
                 high_press_count, metrics.duration_secs
             ),
             importance: Importance::High,
@@ -304,8 +311,23 @@ fn generate_coach_insights(metrics: &ClipMetrics, insights: &mut Vec<TacticalIns
             category: InsightCategory::Formation,
             title: format!("{} shape", team_label(shape.team, &metrics.coach_metrics)),
             description: format!(
-                "{} average width {:.1}m, depth {:.1}m, line height {:.1}m. This is the structural picture a coach wants before judging individuals.",
-                team_label(shape.team, &metrics.coach_metrics), shape.width_m, shape.depth_m, shape.line_height_m
+                "{} average width {}m, depth {}m, line height {}m. This is the structural picture a coach wants before judging individuals.",
+                team_label(shape.team, &metrics.coach_metrics),
+                crate::pitch_mapping::format_measure(
+                    shape.width_m,
+                    1,
+                    metrics.measurements_are_approximate
+                ),
+                crate::pitch_mapping::format_measure(
+                    shape.depth_m,
+                    1,
+                    metrics.measurements_are_approximate
+                ),
+                crate::pitch_mapping::format_measure(
+                    shape.line_height_m,
+                    1,
+                    metrics.measurements_are_approximate
+                ),
             ),
             importance: Importance::Medium,
         });

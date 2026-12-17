@@ -698,32 +698,47 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
         return None;
     }
 
-    let mut best_lines: Option<AutoPitchCalibration> = None;
+    let mut best_wide: Option<AutoPitchCalibration> = None;
+    let mut best_circle: Option<AutoPitchCalibration> = None;
     let mut best_grass: Option<AutoPitchCalibration> = None;
     for index in sample_calibration_frames(frames.len()) {
         let Some(auto) = calibrate_frame(&frames[index]) else {
             continue;
         };
-        if auto.used_pitch_lines {
-            let replace = best_lines
-                .as_ref()
-                .map(|current| auto.confidence > current.confidence)
-                .unwrap_or(true);
-            if replace {
-                best_lines = Some(auto);
+        match auto.calibration.basis {
+            CalibrationBasis::PitchLines => {
+                let replace = best_wide
+                    .as_ref()
+                    .map(|current| auto.confidence > current.confidence)
+                    .unwrap_or(true);
+                if replace {
+                    best_wide = Some(auto);
+                }
             }
-        } else {
-            let replace = best_grass
-                .as_ref()
-                .map(|current| grass_rank(&auto) > grass_rank(current))
-                .unwrap_or(true);
-            if replace {
-                best_grass = Some(auto);
+            CalibrationBasis::CenterCircle => {
+                let replace = best_circle
+                    .as_ref()
+                    .map(|current| auto.confidence > current.confidence)
+                    .unwrap_or(true);
+                if replace {
+                    best_circle = Some(auto);
+                }
+            }
+            _ => {
+                let replace = best_grass
+                    .as_ref()
+                    .map(|current| grass_rank(&auto) > grass_rank(current))
+                    .unwrap_or(true);
+                if replace {
+                    best_grass = Some(auto);
+                }
             }
         }
     }
 
-    if let Some(lines) = best_lines {
+    // A penalty box or goal line spans the pitch. Prefer that over a centre-circle
+    // fit, even when the circle frame scores a little higher.
+    if let Some(lines) = best_wide {
         if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE {
             log::info!(
                 "Pitch calibration: white lines {:.0}% confidence, mean error {:.2} m",
@@ -731,6 +746,16 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
                 lines.mean_error_m
             );
             return Some(lines);
+        }
+    }
+    if let Some(circle) = best_circle {
+        if circle.confidence >= MIN_RELIABLE_LINE_CONFIDENCE {
+            log::info!(
+                "Pitch calibration: centre circle {:.0}% confidence, mean error {:.2} m",
+                circle.confidence * 100.0,
+                circle.mean_error_m
+            );
+            return Some(circle);
         }
     }
     if let Some(grass) = &best_grass {
@@ -793,7 +818,11 @@ fn resolve_line_or_grass(
                 mode: CalibrationMode::Automatic,
                 line_correspondences: attempt.correspondences,
                 confidence: Some(attempt.confidence),
-                basis: CalibrationBasis::PitchLines,
+                basis: if attempt.uses_center_circle {
+                    CalibrationBasis::CenterCircle
+                } else {
+                    CalibrationBasis::PitchLines
+                },
             };
             return Some(AutoPitchCalibration {
                 calibration,
@@ -979,6 +1008,7 @@ mod tests {
             auto.confidence
         );
         assert_eq!(auto.calibration.basis, CalibrationBasis::GrassEdges);
+        assert!(auto.calibration.basis.measurements_are_approximate());
         let scene = auto.scene.as_ref().expect("scene");
         let grass = auto_calibration_from_scene(scene);
         for i in 0..4 {
@@ -1020,6 +1050,112 @@ mod tests {
                 (back.y - y).abs()
             );
         }
+    }
+
+    /// Midfield broadcast: halfway line and centre circle in frame, penalty boxes out.
+    fn project_midfield(x: f64, y: f64) -> (f64, f64) {
+        let h = [
+            [18.0, 0.05, -625.0],
+            [0.02, 4.6, 30.0],
+            [0.00015, 0.004, 1.0],
+        ];
+        let u = h[0][0] * x + h[0][1] * y + h[0][2];
+        let v = h[1][0] * x + h[1][1] * y + h[1][2];
+        let w = h[2][0] * x + h[2][1] * y + h[2][2];
+        (u / w, v / w)
+    }
+
+    fn draw_midfield_segment(image: &mut RgbImage, start: (f64, f64), end: (f64, f64)) {
+        let steps = ((end.0 - start.0).hypot(end.1 - start.1) / 0.12)
+            .ceil()
+            .max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let (u, v) = project_midfield(
+                start.0 + (end.0 - start.0) * t,
+                start.1 + (end.1 - start.1) * t,
+            );
+            paint_disk(image, u, v, 1.45, [244, 244, 244]);
+        }
+    }
+
+    fn synthetic_midfield_frame() -> RgbImage {
+        let mut image = RgbImage::from_pixel(640, 360, Rgb([12, 16, 20]));
+        let mut y = 0.0;
+        while y <= PITCH_WIDTH {
+            let mut x = 30.0;
+            while x <= 78.0 {
+                let (u, v) = project_midfield(x, y);
+                paint_disk(&mut image, u, v, 1.05, [32, 130, 46]);
+                x += 0.35;
+            }
+            y += 0.35;
+        }
+        draw_midfield_segment(&mut image, (30.0, 0.0), (78.0, 0.0));
+        draw_midfield_segment(&mut image, (30.0, PITCH_WIDTH), (78.0, PITCH_WIDTH));
+        draw_midfield_segment(
+            &mut image,
+            (PITCH_LENGTH / 2.0, 0.0),
+            (PITCH_LENGTH / 2.0, PITCH_WIDTH),
+        );
+        let radius = crate::pitch_mapping::CENTER_CIRCLE_RADIUS;
+        let steps = 400;
+        for i in 0..steps {
+            let a0 = std::f64::consts::TAU * i as f64 / steps as f64;
+            let a1 = std::f64::consts::TAU * (i + 1) as f64 / steps as f64;
+            draw_midfield_segment(
+                &mut image,
+                (
+                    PITCH_LENGTH / 2.0 + radius * a0.cos(),
+                    PITCH_WIDTH / 2.0 + radius * a0.sin(),
+                ),
+                (
+                    PITCH_LENGTH / 2.0 + radius * a1.cos(),
+                    PITCH_WIDTH / 2.0 + radius * a1.sin(),
+                ),
+            );
+        }
+        image
+    }
+
+    #[test]
+    fn midfield_view_uses_the_centre_circle_instead_of_stretching_the_grass() {
+        let image = synthetic_midfield_frame();
+        let auto = calibrate_image(&image).expect("midfield frame should calibrate");
+        assert!(
+            auto.used_pitch_lines,
+            "centre circle should be a measured fit, confidence {}",
+            auto.confidence
+        );
+        assert!(auto.confidence >= MIN_RELIABLE_LINE_CONFIDENCE);
+        assert_eq!(auto.calibration.basis, CalibrationBasis::CenterCircle);
+        assert!(!auto.calibration.basis.measurements_are_approximate());
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        for (x, y) in [
+            (52.5, 0.0),
+            (52.5, 68.0),
+            (52.5, 34.0),
+            (43.35, 34.0),
+            (61.65, 34.0),
+            (52.5, 24.85),
+            (52.5, 43.15),
+        ] {
+            let (u, v) = project_midfield(x, y);
+            let back = mapper.image_to_pitch(u, v);
+            assert!(
+                (back.x - x).abs() < 2.5 && (back.y - y).abs() < 2.5,
+                "pitch ({x}, {y}) came back as ({:.2}, {:.2})",
+                back.x,
+                back.y
+            );
+        }
+        let (u1, v1) = project_midfield(42.0, 34.0);
+        let (u2, v2) = project_midfield(62.0, 34.0);
+        let gap = (mapper.image_to_pitch(u1, v1).x - mapper.image_to_pitch(u2, v2).x).abs();
+        assert!(
+            (gap - 20.0).abs() < 3.0,
+            "a 20 m gap across the circle came back as {gap:.1} m"
+        );
     }
 
     #[test]

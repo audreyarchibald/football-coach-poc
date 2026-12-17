@@ -4,10 +4,10 @@
 // a rough frame. This module finds touchlines, the halfway line and penalty
 // lines, pairs their intersections with the metre model, and scores the fit.
 
-use super::{is_pitch_green, is_pitch_line};
+use super::is_pitch_green;
 use crate::pitch_mapping::{
-    fit_homography, CalibrationCorrespondence, PitchReferencePoint, Point2D, PENALTY_AREA_DEPTH,
-    PENALTY_AREA_WIDTH, PITCH_LENGTH, PITCH_WIDTH,
+    fit_homography, CalibrationCorrespondence, PitchReferencePoint, Point2D, CENTER_CIRCLE_RADIUS,
+    PENALTY_AREA_DEPTH, PENALTY_AREA_WIDTH, PITCH_LENGTH, PITCH_WIDTH,
 };
 use image::RgbImage;
 use nalgebra::Matrix3;
@@ -17,6 +17,8 @@ pub(crate) struct LineFitAttempt {
     pub correspondences: Vec<CalibrationCorrespondence>,
     pub confidence: f32,
     pub rmse_m: f64,
+    /// Scale came from the centre circle because the penalty areas were not usable.
+    pub uses_center_circle: bool,
 }
 
 pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
@@ -24,6 +26,7 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
         correspondences: Vec::new(),
         confidence: 0.0,
         rmse_m: f64::INFINITY,
+        uses_center_circle: false,
     };
     if image.width() < 64 || image.height() < 64 {
         return empty;
@@ -58,7 +61,14 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
         }
     }
 
-    let Some(halfway) = identify_halfway(&full, top, bottom, image) else {
+    // A halfway line that fades before the advertising boards is only a partial
+    // span. Use those when nothing reaches both touchlines.
+    let halfway_pool: Vec<&FittedLine> = if full.is_empty() {
+        partial.clone()
+    } else {
+        full.clone()
+    };
+    let Some(halfway) = identify_halfway(&halfway_pool, top, bottom, image) else {
         return empty;
     };
 
@@ -92,12 +102,24 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
         &mut pairs,
     );
 
+    // A view of the halfway line and centre circle has only two intersections
+    // until the circle's known 9.15 m radius supplies the off-axis points.
+    // A fit that already has penalty or goal landmarks is left unchanged.
+    let mut uses_center_circle = false;
+    if pairs.len() < 4 {
+        if let Some(extra) = center_circle_landmarks(image, halfway, top, bottom) {
+            pairs.extend(extra);
+            uses_center_circle = true;
+        }
+    }
+
     dedup_pairs(&mut pairs);
     if pairs.len() < 4 {
         return LineFitAttempt {
             correspondences: pairs,
             confidence: 0.0,
             rmse_m: f64::INFINITY,
+            uses_center_circle: false,
         };
     }
 
@@ -108,6 +130,7 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
             correspondences: pairs,
             confidence: 0.0,
             rmse_m: f64::INFINITY,
+            uses_center_circle: false,
         };
     };
 
@@ -117,11 +140,355 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
         confidence *= 0.4;
     }
 
+    let span_x = pairs
+        .iter()
+        .map(|pair| pair.pitch.x)
+        .fold(f64::MIN, f64::max)
+        - pairs
+            .iter()
+            .map(|pair| pair.pitch.x)
+            .fold(f64::MAX, f64::min);
+    // Penalty or goal landmarks span much more than the 18.3 m circle diameter.
+    if span_x >= 30.0 {
+        uses_center_circle = false;
+    }
+
     LineFitAttempt {
         correspondences: pairs,
         confidence,
         rmse_m: rmse,
+        uses_center_circle,
     }
+}
+
+/// Landmarks from the halfway line, both touchlines, and the centre circle.
+///
+/// The circle is a known 9.15 m radius. Its intersections with the halfway line
+/// and with the pitch's horizontal through the centre are not collinear, so
+/// they fix a homography when the penalty boxes are off screen.
+fn center_circle_landmarks(
+    image: &RgbImage,
+    halfway: &FittedLine,
+    top: &FittedLine,
+    bottom: &FittedLine,
+) -> Option<Vec<CalibrationCorrespondence>> {
+    let top_hit = intersect(halfway, top)?;
+    let bottom_hit = intersect(halfway, bottom)?;
+    let t_top = halfway.parameter(top_hit.x, top_hit.y);
+    let t_bot = halfway.parameter(bottom_hit.x, bottom_hit.y);
+    let t_lo = t_top.min(t_bot);
+    let t_hi = t_top.max(t_bot);
+    let span = t_hi - t_lo;
+    if span < 40.0 {
+        return None;
+    }
+
+    let probe = halfway.point_at((t_lo + t_hi) * 0.5);
+    let (dir_x, dir_y) = center_parallel_direction(top, bottom, probe)?;
+    let max_step = span * 0.85;
+    let mut hits: Vec<(f64, f64)> = Vec::new();
+    let mut t = t_lo + span * 0.12;
+    while t < t_hi - span * 0.12 {
+        let origin = halfway.point_at(t);
+        if let Some((_, _, chord)) = symmetric_chord(image, origin, dir_x, dir_y, 8.0, max_step) {
+            hits.push((t, chord));
+        }
+        t += 3.0;
+    }
+    // Players make isolated long chords. The circle is the run of them nearest
+    // the middle of the two touchlines.
+    let t_mid = (t_lo + t_hi) * 0.5;
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    for hit in hits {
+        if runs
+            .last()
+            .and_then(|run| run.last())
+            .map(|(prev, _)| hit.0 - prev <= 18.0)
+            .unwrap_or(false)
+        {
+            runs.last_mut().unwrap().push(hit);
+        } else {
+            runs.push(vec![hit]);
+        }
+    }
+    let best_peak = runs
+        .iter()
+        .map(|run| run.iter().map(|(_, chord)| *chord).fold(0.0, f64::max))
+        .fold(0.0, f64::max);
+    let chosen = runs
+        .into_iter()
+        .filter(|run| run.len() >= 3)
+        .filter(|run| {
+            let peak = run.iter().map(|(_, chord)| *chord).fold(0.0, f64::max);
+            let median = run[run.len() / 2].0;
+            peak >= best_peak * 0.7 && peak >= 40.0 && (median - t_mid).abs() <= span * 0.22
+        })
+        .min_by(|a, b| {
+            let da = (a[a.len() / 2].0 - t_mid).abs();
+            let db = (b[b.len() / 2].0 - t_mid).abs();
+            da.total_cmp(&db)
+        });
+    let Some(run) = chosen else {
+        log::debug!("centre circle: no central chord run, span {span:.0}");
+        return None;
+    };
+    let (t_peak, best_score) = run
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+
+    let toward_lo = chord_limit(
+        image, halfway, t_peak, t_lo, dir_x, dir_y, max_step, best_score,
+    );
+    let toward_hi = chord_limit(
+        image, halfway, t_peak, t_hi, dir_x, dir_y, max_step, best_score,
+    );
+    let (t_ct, t_cb) = if (toward_lo - t_top).abs() <= (toward_hi - t_top).abs() {
+        (toward_lo, toward_hi)
+    } else {
+        (toward_hi, toward_lo)
+    };
+    let between = |value: f64| value > t_lo + span * 0.04 && value < t_hi - span * 0.04;
+    let ends_separated = between(t_ct) && between(t_cb) && (t_ct - t_cb).abs() >= span * 0.08;
+
+    let y_top = PITCH_WIDTH / 2.0 - CENTER_CIRCLE_RADIUS;
+    let y_bottom = PITCH_WIDTH / 2.0 + CENTER_CIRCLE_RADIUS;
+    let expected = cross_ratio(0.0, PITCH_WIDTH, y_top, y_bottom)?;
+    let actual = cross_ratio(t_top, t_bot, t_ct, t_cb);
+    let ends_are_metric = ends_separated
+        && actual
+            .map(|value| (value - expected).abs() / expected.abs() < 0.35)
+            .unwrap_or(false);
+    // The widest constant-width chord is the circle's horizontal diameter even
+    // when the along-line ends are short of the tangent. Those ends are only
+    // used as extra landmarks when their cross-ratio matches 9.15 m.
+    let t_center = if ends_are_metric {
+        match fit_axis_homography([(t_top, 0.0), (t_ct, y_top), (t_bot, PITCH_WIDTH)]) {
+            Some((a, b, c)) => {
+                let predicted = apply_axis_homography(a, b, c, t_cb);
+                if (predicted - y_bottom).abs() > 4.0 {
+                    log::debug!(
+                        "centre circle: bottom maps to {predicted:.1} m, expected {y_bottom:.1}"
+                    );
+                    t_peak
+                } else {
+                    invert_axis_homography(a, b, c, PITCH_WIDTH / 2.0)
+                        .filter(|t_center| between(*t_center))
+                        .unwrap_or(t_peak)
+                }
+            }
+            None => t_peak,
+        }
+    } else {
+        t_peak
+    };
+    let center = halfway.point_at(t_center);
+    let (dir_x, dir_y) = center_parallel_direction(top, bottom, center)?;
+    let (left, right, _) = symmetric_chord(image, center, dir_x, dir_y, 8.0, max_step)?;
+    let separation = (left.x - right.x).hypot(left.y - right.y);
+    if separation < 16.0 {
+        return None;
+    }
+    let side = |point: Point2D| {
+        halfway.dir_x * (point.y - center.y) - halfway.dir_y * (point.x - center.x)
+    };
+    if side(left) * side(right) >= 0.0 {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    if ends_are_metric {
+        push_pair(
+            &mut pairs,
+            halfway.point_at(t_ct),
+            pitch_point(PITCH_LENGTH / 2.0, y_top),
+        );
+        push_pair(
+            &mut pairs,
+            halfway.point_at(t_cb),
+            pitch_point(PITCH_LENGTH / 2.0, y_bottom),
+        );
+    }
+    push_pair(
+        &mut pairs,
+        left,
+        pitch_point(PITCH_LENGTH / 2.0 - CENTER_CIRCLE_RADIUS, PITCH_WIDTH / 2.0),
+    );
+    push_pair(
+        &mut pairs,
+        right,
+        pitch_point(PITCH_LENGTH / 2.0 + CENTER_CIRCLE_RADIUS, PITCH_WIDTH / 2.0),
+    );
+    push_pair(
+        &mut pairs,
+        center,
+        pitch_point(PITCH_LENGTH / 2.0, PITCH_WIDTH / 2.0),
+    );
+    (pairs.len() >= 3).then_some(pairs)
+}
+
+fn symmetric_chord(
+    image: &RgbImage,
+    origin: Point2D,
+    dir_x: f64,
+    dir_y: f64,
+    min_step: f64,
+    max_step: f64,
+) -> Option<(Point2D, Point2D, f64)> {
+    let one = farthest_thin_crossing(image, origin, dir_x, dir_y, min_step, max_step)?;
+    let other = farthest_thin_crossing(image, origin, -dir_x, -dir_y, min_step, max_step)?;
+    let d_one = (one.x - origin.x).hypot(one.y - origin.y);
+    let d_other = (other.x - origin.x).hypot(other.y - origin.y);
+    let ratio = d_one.min(d_other) / d_one.max(d_other);
+    if ratio < 0.55 || d_one.max(d_other) < 12.0 {
+        return None;
+    }
+    let (left, right) = if one.x <= other.x {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    Some((left, right, d_one.min(d_other)))
+}
+
+/// Last position, walking from `from` toward `toward`, that still sees the circle.
+fn chord_limit(
+    image: &RgbImage,
+    halfway: &FittedLine,
+    from: f64,
+    toward: f64,
+    dir_x: f64,
+    dir_y: f64,
+    max_step: f64,
+    peak: f64,
+) -> f64 {
+    let step = (toward - from).signum() * 2.0;
+    if step.abs() < 1e-6 {
+        return from;
+    }
+    let mut t = from;
+    let mut last = from;
+    while (toward - t).abs() > 2.0 {
+        t += step;
+        let origin = halfway.point_at(t);
+        match symmetric_chord(image, origin, dir_x, dir_y, 4.0, max_step) {
+            Some((_, _, chord)) if chord >= 6.0 && chord <= peak * 1.25 => last = t,
+            _ => break,
+        }
+    }
+    last
+}
+
+fn farthest_thin_crossing(
+    image: &RgbImage,
+    origin: Point2D,
+    dx: f64,
+    dy: f64,
+    min_step: f64,
+    max_step: f64,
+) -> Option<Point2D> {
+    let norm = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let dx = dx / norm;
+    let dy = dy / norm;
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    let mut best: Option<(f64, Point2D)> = None;
+    let mut step = min_step;
+    while step < max_step {
+        let x = (origin.x + dx * step).round() as i32;
+        let y = (origin.y + dy * step).round() as i32;
+        if x < 0 || y < 0 || x >= width || y >= height {
+            break;
+        }
+        if is_paint_ridge(image, x, y) {
+            let mut run = 0.0;
+            while step + run < max_step && run < 16.0 {
+                let ax = (origin.x + dx * (step + run)).round() as i32;
+                let ay = (origin.y + dy * (step + run)).round() as i32;
+                if ax < 0 || ay < 0 || ax >= width || ay >= height || !is_paint_ridge(image, ax, ay)
+                {
+                    break;
+                }
+                run += 1.0;
+            }
+            if (1.0..=8.0).contains(&run) {
+                let mid = step + run * 0.5;
+                best = Some((
+                    mid,
+                    Point2D {
+                        x: origin.x + dx * mid,
+                        y: origin.y + dy * mid,
+                    },
+                ));
+            }
+            step += run.max(1.0);
+            continue;
+        }
+        step += 1.0;
+    }
+    best.map(|(_, point)| point)
+}
+
+fn center_parallel_direction(
+    top: &FittedLine,
+    bottom: &FittedLine,
+    center: Point2D,
+) -> Option<(f64, f64)> {
+    if let Some(vanishing) = intersect(top, bottom) {
+        let dx = vanishing.x - center.x;
+        let dy = vanishing.y - center.y;
+        let distance = dx.hypot(dy);
+        if distance > 40.0 && distance < 50_000.0 {
+            return Some((dx / distance, dy / distance));
+        }
+    }
+    let mut dx = top.dir_x;
+    let mut dy = top.dir_y;
+    if top.dir_x * bottom.dir_x + top.dir_y * bottom.dir_y < 0.0 {
+        dx = -dx;
+        dy = -dy;
+    }
+    let norm = dx.hypot(dy);
+    (norm > 1e-6).then_some((dx / norm, dy / norm))
+}
+
+fn cross_ratio(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
+    let numer = (c - a) / (d - a);
+    let denom = (c - b) / (d - b);
+    if !numer.is_finite() || !denom.is_finite() || denom.abs() < 1e-8 {
+        return None;
+    }
+    let ratio = numer / denom;
+    ratio.is_finite().then_some(ratio)
+}
+
+fn fit_axis_homography(points: [(f64, f64); 3]) -> Option<(f64, f64, f64)> {
+    let mut matrix = Matrix3::zeros();
+    let mut rhs = nalgebra::Vector3::zeros();
+    for (index, (t, y)) in points.iter().enumerate() {
+        matrix[(index, 0)] = *t;
+        matrix[(index, 1)] = 1.0;
+        matrix[(index, 2)] = -t * y;
+        rhs[index] = *y;
+    }
+    let solved = matrix.lu().solve(&rhs)?;
+    solved
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some((solved[0], solved[1], solved[2]))
+}
+
+fn apply_axis_homography(a: f64, b: f64, c: f64, t: f64) -> f64 {
+    (a * t + b) / (c * t + 1.0)
+}
+
+fn invert_axis_homography(a: f64, b: f64, c: f64, y: f64) -> Option<f64> {
+    let denom = y * c - a;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let t = (b - y) / denom;
+    t.is_finite().then_some(t)
 }
 
 fn pitch_point(x: f64, y: f64) -> Point2D {
@@ -397,7 +764,9 @@ fn identify_halfway<'a>(
         }
     }
     let (best_line, best_score) = best?;
-    if best_score >= 0.18 {
+    // The circle only crosses the middle of the halfway line, so a strict
+    // fraction of every sample stays low even when the circle is obvious.
+    if best_score >= 0.18 || (full.len() == 1 && best_score >= 0.05) {
         return Some(best_line);
     }
     if full.len() >= 3 {
@@ -421,15 +790,25 @@ fn circle_score(line: &FittedLine, top: &FittedLine, bottom: &FittedLine, image:
     };
     let samples = 18;
     let mut both_sides = 0;
+    let span = (bottom_hit.x - top_hit.x).hypot(bottom_hit.y - top_hit.y);
+    // The old 70 px cap only sees the circle on a small synthetic frame. On a
+    // 720p broadcast the same 9.15 m radius is well over 100 px.
+    let max_step = ((span * 0.72) as i32).clamp(70, 420);
     for i in 1..samples {
         let t = i as f64 / samples as f64;
         let x = top_hit.x + (bottom_hit.x - top_hit.x) * t;
         let y = top_hit.y + (bottom_hit.y - top_hit.y) * t;
-        let left = perpendicular_white(image, x, y, -line.dir_y, line.dir_x);
-        let right = perpendicular_white(image, x, y, line.dir_y, -line.dir_x);
-        if let (Some(d_left), Some(d_right)) = (left, right) {
+        let origin = Point2D { x, y };
+        // The first bright pixel is often a player. The circle is the far thin ridge.
+        let left =
+            farthest_thin_crossing(image, origin, -line.dir_y, line.dir_x, 8.0, max_step as f64);
+        let right =
+            farthest_thin_crossing(image, origin, line.dir_y, -line.dir_x, 8.0, max_step as f64);
+        if let (Some(left), Some(right)) = (left, right) {
+            let d_left = (left.x - x).hypot(left.y - y);
+            let d_right = (right.x - x).hypot(right.y - y);
             let ratio = d_left.min(d_right) / d_left.max(d_right);
-            if ratio > 0.55 && d_left > 8.0 && d_left < 70.0 {
+            if ratio > 0.55 && d_left > 8.0 && d_left < max_step as f64 {
                 both_sides += 1;
             }
         }
@@ -437,31 +816,12 @@ fn circle_score(line: &FittedLine, top: &FittedLine, bottom: &FittedLine, image:
     both_sides as f32 / (samples - 1) as f32
 }
 
-fn perpendicular_white(image: &RgbImage, x: f64, y: f64, dx: f64, dy: f64) -> Option<f64> {
-    let norm = (dx * dx + dy * dy).sqrt().max(1e-6);
-    let dx = dx / norm;
-    let dy = dy / norm;
-    for step in 8..70 {
-        let px = (x + dx * step as f64).round() as i32;
-        let py = (y + dy * step as f64).round() as i32;
-        if px < 0 || py < 0 || px >= image.width() as i32 || py >= image.height() as i32 {
-            return None;
-        }
-        let pixel = image.get_pixel(px as u32, py as u32).0;
-        if is_pitch_line(pixel) && has_green_neighbor(image, px, py, 3) {
-            return Some(step as f64);
-        }
-    }
-    None
-}
-
 fn circle_agrees(image: &RgbImage, lines: &[FittedLine], homography: &Matrix3<f64>) -> bool {
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     for y in 0..image.height() {
         for x in 0..image.width() {
-            let pixel = image.get_pixel(x, y).0;
-            if !is_pitch_line(pixel) {
+            if !is_paint_ridge(image, x as i32, y as i32) {
                 continue;
             }
             let px = x as f64;
@@ -536,7 +896,11 @@ fn score_correspondences(pitch_points: &[Point2D], count: usize, rmse: f64) -> f
     }
     let span_x = max_x - min_x;
     let span_y = max_y - min_y;
-    if span_x < 20.0 || span_y < 20.0 {
+    // A centre-circle fit is only 18.3 m wide, but it runs the full 68 m between
+    // the touchlines. A small cluster that is short in both directions is still rejected.
+    let full_width_circle = span_x >= 15.0 && span_y >= 50.0;
+    let wide_landmarks = span_x >= 20.0 && span_y >= 20.0;
+    if !full_width_circle && !wide_landmarks {
         return 0.0;
     }
     let count_score = ((count as f32 - 3.0) / 4.0).clamp(0.0, 1.0);
@@ -616,12 +980,11 @@ fn line_pixels(image: &RgbImage) -> Vec<(f64, f64)> {
     // image so the homography still maps real pixels. Thin lines remain visible.
     let stride = if image.width() > 900 { 2 } else { 1 };
     let mut pixels = Vec::new();
-    let mut y = 0;
-    while y < image.height() {
-        let mut x = 0;
-        while x < image.width() {
-            let pixel = image.get_pixel(x, y).0;
-            if is_pitch_line(pixel) && has_green_neighbor(image, x as i32, y as i32, 3) {
+    let mut y = 3u32;
+    while y + 3 < image.height() {
+        let mut x = 3u32;
+        while x + 3 < image.width() {
+            if is_paint_ridge(image, x as i32, y as i32) {
                 pixels.push((x as f64, y as f64));
             }
             x += stride;
@@ -629,6 +992,40 @@ fn line_pixels(image: &RgbImage) -> Vec<(f64, f64)> {
         y += stride;
     }
     pixels
+}
+
+/// Broadcast white paint is a thin bright ridge, often slightly green from the
+/// grass on either side. A flat colour gate misses it; a shirt is too wide to
+/// be a ridge except at its edge.
+fn is_paint_ridge(image: &RgbImage, x: i32, y: i32) -> bool {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    if x < 3 || y < 3 || x + 3 >= width || y + 3 >= height {
+        return false;
+    }
+    let pixel = image.get_pixel(x as u32, y as u32).0;
+    if !looks_like_paint(pixel) || !has_green_neighbor(image, x, y, 3) {
+        return false;
+    }
+    let here = luma(pixel);
+    let horiz = here > luma(image.get_pixel((x - 3) as u32, y as u32).0) + 12.0
+        && here > luma(image.get_pixel((x + 3) as u32, y as u32).0) + 12.0;
+    let vert = here > luma(image.get_pixel(x as u32, (y - 3) as u32).0) + 12.0
+        && here > luma(image.get_pixel(x as u32, (y + 3) as u32).0) + 12.0;
+    horiz || vert
+}
+
+fn looks_like_paint(pixel: [u8; 3]) -> bool {
+    let r = pixel[0] as f64;
+    let g = pixel[1] as f64;
+    let b = pixel[2] as f64;
+    let luma = (r + g + b) / 3.0;
+    let chroma = (r - g).abs().max((g - b).abs()).max((r - b).abs());
+    luma > 150.0 && chroma < 115.0 && b > 100.0 && !(r > g + 30.0 && r > b + 30.0)
+}
+
+fn luma(pixel: [u8; 3]) -> f64 {
+    (pixel[0] as f64 + pixel[1] as f64 + pixel[2] as f64) / 3.0
 }
 
 fn has_green_neighbor(image: &RgbImage, x: i32, y: i32, radius: i32) -> bool {
@@ -729,7 +1126,7 @@ fn fit_hough_lines(pixels: &[(f64, f64)], width: u32, height: u32) -> Vec<Fitted
         if let Some(refined) = line_from_peak(line.theta, line.rho, pixels) {
             line = refined;
         }
-        if line.inliers.len() < 30 || line.span < 24.0 {
+        if line.inliers.len() < 18 || line.span < 24.0 {
             continue;
         }
         accepted.push((line.theta, line.rho));
@@ -755,7 +1152,7 @@ fn line_from_peak(theta: f64, rho: f64, pixels: &[(f64, f64)]) -> Option<FittedL
     let inliers: Vec<(f64, f64)> = pixels
         .iter()
         .copied()
-        .filter(|&(x, y)| (x * cos + y * sin - rho).abs() <= 2.4)
+        .filter(|&(x, y)| (x * cos + y * sin - rho).abs() <= 3.2)
         .collect();
     if inliers.len() < 20 {
         return None;
@@ -766,7 +1163,7 @@ fn line_from_peak(theta: f64, rho: f64, pixels: &[(f64, f64)]) -> Option<FittedL
     let inliers: Vec<(f64, f64)> = pixels
         .iter()
         .copied()
-        .filter(|&(x, y)| (x * cos + y * sin - rho).abs() <= 2.4)
+        .filter(|&(x, y)| (x * cos + y * sin - rho).abs() <= 3.2)
         .collect();
     if inliers.len() < 20 {
         return None;
@@ -825,7 +1222,7 @@ fn touchlines<'a>(
     width: u32,
     height: u32,
 ) -> Option<(&'a FittedLine, &'a FittedLine)> {
-    let min_span = width as f64 * 0.42;
+    let min_span = width as f64 * 0.22;
     let mut horizontal: Vec<&FittedLine> = lines
         .iter()
         .filter(|line| line.dir_x.abs() > line.dir_y.abs() && line.span >= min_span)
@@ -885,6 +1282,8 @@ pub(crate) fn display_slots(
         PitchReferencePoint::TopRightCorner,
         PitchReferencePoint::BottomRightCorner,
         PitchReferencePoint::BottomLeftCorner,
+        PitchReferencePoint::CenterCircleLeft,
+        PitchReferencePoint::CenterCircleRight,
         PitchReferencePoint::CenterCircleTop,
         PitchReferencePoint::CenterCircleBottom,
         PitchReferencePoint::CenterSpot,

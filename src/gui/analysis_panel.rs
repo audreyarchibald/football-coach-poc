@@ -7,7 +7,20 @@ use crate::metrics::coach::{team_label, CoachMetrics, TeamId};
 use crate::metrics::match_analysis::{
     CrossEvent, MatchAnalysis, PitchLane, PitchThird, WeakPlayerScore,
 };
+use crate::metrics::ClipMetrics;
+use crate::pitch_mapping::{format_measure, qualify_zone};
 use eframe::egui;
+
+fn measurement_banner(metrics: &ClipMetrics, ui: &mut egui::Ui) {
+    if metrics.measurements_are_approximate && !metrics.measurement_note.is_empty() {
+        ui.label(
+            egui::RichText::new(&metrics.measurement_note)
+                .color(colors::ACCENT)
+                .small(),
+        );
+        ui.add_space(6.0);
+    }
+}
 
 pub fn show(app: &mut CoachApp, ui: &mut egui::Ui) {
     ui.heading(egui::RichText::new("Analysis").color(colors::ACCENT));
@@ -536,9 +549,11 @@ fn show_events_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
 
     let snapshot = app.metrics.as_ref().map(|metrics| {
         let coach = &metrics.coach_metrics;
-        let text = crate::metrics::events::events_tab_text(&metrics.events, |team| {
-            team_label(team, coach)
-        });
+        let text = crate::metrics::events::events_tab_text(
+            &metrics.events,
+            metrics.measurements_are_approximate,
+            |team| team_label(team, coach),
+        );
         let team_lines: Vec<(String, egui::Color32)> = text
             .team_lines
             .into_iter()
@@ -558,10 +573,10 @@ fn show_events_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
             .into_iter()
             .map(|row| (row.secs, row.frame, row.line))
             .collect();
-        (team_lines, text.player_lines, rows, text.empty)
+        (team_lines, text.player_lines, rows, text.empty, text.notice)
     });
 
-    let Some((team_lines, player_lines, rows, empty)) = snapshot else {
+    let Some((team_lines, player_lines, rows, empty, notice)) = snapshot else {
         ui.label(
             egui::RichText::new("Run analysis to build the pass and shot timeline.")
                 .color(colors::TEXT_SECONDARY),
@@ -582,6 +597,11 @@ fn show_events_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
             .small(),
         );
         return;
+    }
+
+    if let Some(notice) = &notice {
+        ui.label(egui::RichText::new(notice).color(colors::ACCENT).small());
+        ui.add_space(6.0);
     }
 
     ui.label(egui::RichText::new("Teams").strong());
@@ -615,6 +635,7 @@ fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
         return;
     };
 
+    measurement_banner(metrics, ui);
     ui.label(egui::RichText::new("Phase Review").strong());
     if let Some(phase) = &metrics.coach_metrics.dominant_phase {
         ui.label(format!("Dominant phase: {}", phase));
@@ -622,14 +643,15 @@ fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
 
     ui.label(egui::RichText::new("Team Shape").strong());
+    let approximate = metrics.measurements_are_approximate;
     for shape in metrics.coach_metrics.team_shapes.values() {
         ui.label(format!(
-            "{} | width {:.1}m | depth {:.1}m | line height {:.1}m | compactness {:.0} m²",
+            "{} | width {}m | depth {}m | line height {}m | compactness {} m²",
             team_label(shape.team, &metrics.coach_metrics),
-            shape.width_m,
-            shape.depth_m,
-            shape.line_height_m,
-            shape.compactness_m2
+            format_measure(shape.width_m, 1, approximate),
+            format_measure(shape.depth_m, 1, approximate),
+            format_measure(shape.line_height_m, 1, approximate),
+            format_measure(shape.compactness_m2, 0, approximate),
         ));
     }
 
@@ -653,13 +675,13 @@ fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Line / Unit Analysis").strong());
         for lines in metrics.coach_metrics.team_lines.values() {
             ui.label(format!(
-                "{} | back {:.1}m | mid {:.1}m | front {:.1}m | B-M {:.1}m | M-F {:.1}m | between-lines {:.0}%",
+                "{} | back {}m | mid {}m | front {}m | B-M {}m | M-F {}m | between-lines {:.0}%",
                 team_label(lines.team, &metrics.coach_metrics),
-                lines.back_line_height_m,
-                lines.midfield_height_m,
-                lines.front_line_height_m,
-                lines.back_to_mid_spacing_m,
-                lines.mid_to_front_spacing_m,
+                format_measure(lines.back_line_height_m, 1, approximate),
+                format_measure(lines.midfield_height_m, 1, approximate),
+                format_measure(lines.front_line_height_m, 1, approximate),
+                format_measure(lines.back_to_mid_spacing_m, 1, approximate),
+                format_measure(lines.mid_to_front_spacing_m, 1, approximate),
                 lines.between_lines_occupation_score * 100.0,
             ));
         }
@@ -671,12 +693,12 @@ fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
         for sample in metrics.coach_metrics.frame_team_shapes.iter().take(8) {
             ui.label(
                 egui::RichText::new(format!(
-                    "{:.1}s | {} | width {:.1}m | depth {:.1}m | compactness {:.0} m² | support {:.0}% | rest defense {:.0}%",
+                    "{:.1}s | {} | width {}m | depth {}m | compactness {} m² | support {:.0}% | rest defense {:.0}%",
                     sample.timestamp_secs,
                     team_label(sample.team, &metrics.coach_metrics),
-                    sample.width_m,
-                    sample.depth_m,
-                    sample.compactness_m2,
+                    format_measure(sample.width_m, 1, approximate),
+                    format_measure(sample.depth_m, 1, approximate),
+                    format_measure(sample.compactness_m2, 0, approximate),
                     sample.support_score * 100.0,
                     sample.rest_defense_score * 100.0,
                 ))
@@ -691,11 +713,11 @@ fn show_coach_tab(app: &CoachApp, ui: &mut egui::Ui) {
         for sample in metrics.coach_metrics.frame_line_samples.iter().take(8) {
             ui.label(
                 egui::RichText::new(format!(
-                    "{:.1}s | {} | B-M {:.1}m | M-F {:.1}m | between-lines {:.0}%",
+                    "{:.1}s | {} | B-M {}m | M-F {}m | between-lines {:.0}%",
                     sample.timestamp_secs,
                     team_label(sample.team, &metrics.coach_metrics),
-                    sample.back_to_mid_spacing_m,
-                    sample.mid_to_front_spacing_m,
+                    format_measure(sample.back_to_mid_spacing_m, 1, approximate),
+                    format_measure(sample.mid_to_front_spacing_m, 1, approximate),
                     sample.between_lines_occupation_score * 100.0,
                 ))
                 .color(colors::TEXT_SECONDARY),
@@ -847,6 +869,7 @@ fn show_tracking_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
         // Player metrics table
         if let Some(metrics) = &app.metrics {
             ui.add_space(12.0);
+            measurement_banner(metrics, ui);
             ui.label(egui::RichText::new("Player Stats").strong());
 
             egui::Grid::new("player_stats_grid")
@@ -859,15 +882,16 @@ fn show_tracking_tab(app: &mut CoachApp, ui: &mut egui::Ui) {
                     ui.label(egui::RichText::new("Touches").strong());
                     ui.end_row();
 
+                    let approximate = metrics.measurements_are_approximate;
                     let mut players: Vec<_> = metrics.player_metrics.values().collect();
                     players.retain(|player| player.total_distance_m.is_finite());
                     players.sort_by(|a, b| b.total_distance_m.total_cmp(&a.total_distance_m));
 
                     for p in players.iter().take(15) {
                         ui.label(format!("#{}", p.track_id));
-                        ui.label(format!("{:.1}", p.total_distance_m));
-                        ui.label(format!("{:.1}", p.avg_speed_kmh));
-                        ui.label(format!("{:.1}", p.max_speed_kmh));
+                        ui.label(format_measure(p.total_distance_m, 1, approximate));
+                        ui.label(format_measure(p.avg_speed_kmh, 1, approximate));
+                        ui.label(format_measure(p.max_speed_kmh, 1, approximate));
                         ui.label(format!("{}", p.touches));
                         ui.end_row();
                     }
@@ -1028,17 +1052,23 @@ fn show_match_plan_tab(app: &CoachApp, ui: &mut egui::Ui) {
         .small(),
     );
     ui.add_space(10.0);
+    measurement_banner(metrics, ui);
 
-    show_possession_section(ma, coach, ui);
+    show_possession_section(ma, coach, metrics.measurements_are_approximate, ui);
     ui.add_space(14.0);
     show_crossing_section(ma, coach, ui);
     ui.add_space(14.0);
-    show_running_section(ma, coach, ui);
+    show_running_section(ma, coach, metrics.measurements_are_approximate, ui);
     ui.add_space(14.0);
     show_weakest_section(ma, coach, ui);
 }
 
-fn show_possession_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut egui::Ui) {
+fn show_possession_section(
+    ma: &MatchAnalysis,
+    coach: &CoachMetrics,
+    approximate: bool,
+    ui: &mut egui::Ui,
+) {
     egui::CollapsingHeader::new(
         egui::RichText::new("Possession — time, location & switches").strong(),
     )
@@ -1117,7 +1147,11 @@ fn show_possession_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut eg
                     PitchThird::Attacking,
                 ] {
                     let t = tp.third_time_secs.get(&third).copied().unwrap_or(0.0);
-                    ui.label(format!("{} {:.1}s", third, t));
+                    ui.label(format!(
+                        "{} {:.1}s",
+                        qualify_zone(&third.to_string(), approximate),
+                        t
+                    ));
                 }
             });
             // Lanes
@@ -1125,7 +1159,11 @@ fn show_possession_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut eg
                 ui.label(egui::RichText::new("Lanes:").color(colors::TEXT_SECONDARY));
                 for lane in [PitchLane::Left, PitchLane::Central, PitchLane::Right] {
                     let t = tp.lane_time_secs.get(&lane).copied().unwrap_or(0.0);
-                    ui.label(format!("{} {:.1}s", lane, t));
+                    ui.label(format!(
+                        "{} {:.1}s",
+                        qualify_zone(&lane.to_string(), approximate),
+                        t
+                    ));
                 }
             });
             // Switches
@@ -1221,7 +1259,12 @@ fn zones_summary(ev: &CrossEvent) -> String {
     parts.join(", ")
 }
 
-fn show_running_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut egui::Ui) {
+fn show_running_section(
+    ma: &MatchAnalysis,
+    coach: &CoachMetrics,
+    approximate: bool,
+    ui: &mut egui::Ui,
+) {
     egui::CollapsingHeader::new(
         egui::RichText::new("Running — distance, high-speed & sprints").strong(),
     )
@@ -1239,9 +1282,9 @@ fn show_running_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut egui:
         for tr in &r.teams {
             ui.label(
                 egui::RichText::new(format!(
-                    "{} — {:.0} m total, {:.1}s HSR, {} sprints ({} players)",
+                    "{} — {} m total, {:.1}s HSR, {} sprints ({} players)",
                     team_label(tr.team, coach),
-                    tr.total_distance_m,
+                    format_measure(tr.total_distance_m, 0, approximate),
                     tr.high_speed_run_secs,
                     tr.sprint_count,
                     tr.players_counted
@@ -1273,10 +1316,10 @@ fn show_running_section(ma: &MatchAnalysis, coach: &CoachMetrics, ui: &mut egui:
                         ),
                         None => ui.label(egui::RichText::new("—").color(colors::TEXT_SECONDARY)),
                     };
-                    ui.label(format!("{:.0}", p.total_distance_m));
+                    ui.label(format_measure(p.total_distance_m, 0, approximate));
                     ui.label(format!("{:.1}", p.high_speed_run_secs));
                     ui.label(format!("{}", p.sprint_count));
-                    ui.label(format!("{:.1}", p.max_speed_kmh));
+                    ui.label(format_measure(p.max_speed_kmh, 1, approximate));
                     ui.end_row();
                 }
             });

@@ -58,7 +58,9 @@ cargo run --release -- --analyze --video clip.mp4 --output report.json --profile
 cargo run --release -- --analyze --video clip.mp4 --output report.json --profile coco --annotate frames/
 ```
 
-`--annotate` writes a few frames with detection boxes, plus pass and shot moments with a top-down pitch. The Events tab text is printed. The window is not opened, and nothing is clicked.
+`--annotate` writes a few frames with detection boxes, plus pass and shot moments with a top-down pitch. A yellow outline on that pitch is the camera frame mapped into metres, so a midfield view is not drawn as the whole 105×68 pitch. The Events tab text is printed. The window is not opened, and nothing is clicked.
+
+The pitch fit is the same one the window uses. A penalty box or goal line is preferred. If the sampled frames show the halfway line, both touchlines, and the centre circle but not the penalty areas, the scale is the 9.15 m radius (`calibration_basis: center_circle`). If that fit stays under 60% confidence, the grass outline is used and `measurements_are_approximate` is true: pass distances, shot speeds, thirds, and team depths are marked approximate in the printed Events text and in the JSON. Clicked landmarks are not available in this mode; they remain the override in the window.
 
 ## Train instead of downloading
 

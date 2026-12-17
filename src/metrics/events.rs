@@ -639,10 +639,13 @@ pub struct EventsTabText {
     pub player_lines: Vec<String>,
     pub timeline: Vec<EventsTimelineRow>,
     pub empty: bool,
+    /// Set when pass distances and shot speeds are not a measured pitch fit.
+    pub notice: Option<String>,
 }
 
 pub fn events_tab_text(
     events: &EventAnalysis,
+    approximate: bool,
     mut team_name: impl FnMut(TeamId) -> String,
 ) -> EventsTabText {
     let team_lines = events
@@ -683,10 +686,25 @@ pub fn events_tab_text(
         timeline.push(EventsTimelineRow {
             secs: pass.start_secs,
             frame: pass.start_frame,
-            line: format!(
-                "{:.1}s   {} pass   #{} → #{}   {:.1}m",
-                pass.start_secs, pass.outcome, pass.passer_id, pass.receiver_id, pass.distance_m
-            ),
+            line: if approximate {
+                format!(
+                    "{:.1}s   {} pass   #{} → #{}   ≈{:.0} m",
+                    pass.start_secs,
+                    pass.outcome,
+                    pass.passer_id,
+                    pass.receiver_id,
+                    pass.distance_m
+                )
+            } else {
+                format!(
+                    "{:.1}s   {} pass   #{} → #{}   {:.1}m",
+                    pass.start_secs,
+                    pass.outcome,
+                    pass.passer_id,
+                    pass.receiver_id,
+                    pass.distance_m
+                )
+            },
         });
     }
     for shot in &events.shots {
@@ -702,10 +720,17 @@ pub fn events_tab_text(
         timeline.push(EventsTimelineRow {
             secs: shot.start_secs,
             frame: shot.start_frame,
-            line: format!(
-                "{:.1}s   shot   {}   {:.0} m/s   {goal}",
-                shot.start_secs, shooter, shot.speed_mps
-            ),
+            line: if approximate {
+                format!(
+                    "{:.1}s   shot   {}   ≈{:.0} m/s   {goal}",
+                    shot.start_secs, shooter, shot.speed_mps
+                )
+            } else {
+                format!(
+                    "{:.1}s   shot   {}   {:.0} m/s   {goal}",
+                    shot.start_secs, shooter, shot.speed_mps
+                )
+            },
         });
     }
     timeline.sort_by(|a, b| a.secs.total_cmp(&b.secs).then(a.frame.cmp(&b.frame)));
@@ -715,6 +740,9 @@ pub fn events_tab_text(
         player_lines,
         timeline,
         empty,
+        notice: approximate.then(|| {
+            "Distances and speeds are approximate. The pitch mapping is the grass outline, not measured markings.".to_string()
+        }),
     }
 }
 
@@ -1260,7 +1288,7 @@ mod tests {
             shots: 1,
         });
 
-        let text = events_tab_text(&events, |team| match team {
+        let text = events_tab_text(&events, false, |team| match team {
             TeamId::TeamA => "Red".to_string(),
             TeamId::TeamB => "Blue".to_string(),
         });
@@ -1287,6 +1315,21 @@ mod tests {
             text.timeline[1].line,
             "8.0s   shot   #4   18 m/s   right goal"
         );
+        assert!(text.notice.is_none());
+
+        let approximate = events_tab_text(&events, true, |team| match team {
+            TeamId::TeamA => "Red".to_string(),
+            TeamId::TeamB => "Blue".to_string(),
+        });
+        assert_eq!(
+            approximate.timeline[0].line,
+            "3.2s   completed pass   #4 → #7   ≈12 m"
+        );
+        assert_eq!(
+            approximate.timeline[1].line,
+            "8.0s   shot   #4   ≈18 m/s   right goal"
+        );
+        assert!(approximate.notice.is_some());
         assert_eq!(text.timeline[1].frame, 200);
     }
 }

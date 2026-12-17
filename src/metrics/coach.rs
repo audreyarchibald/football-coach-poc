@@ -317,6 +317,7 @@ pub fn compute_coach_metrics(
         &possession_contexts,
         dominant_areas,
         &team_assignments,
+        mapper.calibration.basis.measurements_are_approximate(),
     );
     let team_colors = summarize_team_colors(&team_assignments, &color_signatures);
 
@@ -777,8 +778,18 @@ fn compute_structural_alerts(
     possession_contexts: &[PossessionContext],
     dominant_areas: &HashMap<u32, PitchArea>,
     team_assignments: &HashMap<u32, TeamId>,
+    approximate: bool,
 ) -> Vec<StructuralAlert> {
     let mut alerts = Vec::new();
+    if approximate {
+        alerts.push(StructuralAlert {
+            team: TeamId::TeamA,
+            title: "Distances are approximate".to_string(),
+            description: "The pitch mapping is the visible grass, not measured markings. Width, depth, and line-height alerts are withheld until landmarks are set.".to_string(),
+            severity: 0.9,
+        });
+        return alerts;
+    }
 
     for (team, shape) in team_shapes {
         if shape.width_m < 20.0 {
