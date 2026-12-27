@@ -5,7 +5,7 @@ The default path downloads a published YOLOv8 fine-tune and exports ONNX next
 to this repo:
 
   python3 scripts/fetch_football_model.py
-  python3 scripts/fetch_football_model.py --imgsz 1280
+  python3 scripts/fetch_football_model.py --imgsz 800
 
 Weights land in models/football.onnx, which is gitignored. The app prefers
 that file and falls back to models/yolov8n.onnx.
@@ -58,7 +58,7 @@ def main() -> int:
         "--imgsz",
         type=int,
         default=None,
-        help="Square export size. Default: the checkpoint's training size (800), or 1280 with --train.",
+        help="Square export size. Default: 1280 for the downloaded checkpoint, or 1280 with --train.",
     )
     parser.add_argument("--pt-url", default=DEFAULT_PT_URL, help="Checkpoint URL used when not training")
     parser.add_argument("--force", action="store_true", help="Overwrite an existing ONNX file")
@@ -79,7 +79,9 @@ def main() -> int:
         imgsz = args.imgsz or 1280
     else:
         pt_path = download_checkpoint(args.pt_url, CACHE / "football-best.pt")
-        imgsz = args.imgsz
+        # The checkpoint was trained at 800. Exporting at 1280 keeps those weights
+        # and gives the ball more pixels on a wide broadcast frame.
+        imgsz = args.imgsz or 1280
     export_onnx(pt_path, output, imgsz)
     print(
         "Done. Restart the app (or leave the profile on Auto). "

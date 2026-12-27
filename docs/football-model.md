@@ -25,13 +25,15 @@ Goalkeepers and referees stay on their own tracks. They are drawn (purple and ye
 
 Players, goalkeepers, and referees use the player confidence (0.25 for a football file, 0.35 for COCO). The ball uses a lower score (0.10 football, 0.15 COCO) because it is only a few pixels in a wide shot. Settings has both sliders.
 
-A static ONNX graph runs at the size it was exported with. The loader reads that size and ignores a different number in config, and says so. `input_size` matters when the export used `dynamic=True`. 1280 is the size to ask for in that case, or when you export again:
+A static ONNX graph runs at the size it was exported with. The loader reads that size and ignores a different number in config, and says so. `input_size` matters when the export used `dynamic=True`. The download path exports at 1280:
 
 ```bash
-python3 scripts/fetch_football_model.py --imgsz 1280 --force
+python3 scripts/fetch_football_model.py --force
 ```
 
-The published checkpoint was trained at 800. Exporting it at 1280 does not retrain it. It only runs the same weights on a larger canvas, which can help the ball and costs more CPU time. `--train --imgsz 1280` is the path that actually learns at 1280.
+The published checkpoint was trained at 800. Exporting it at 1280 does not retrain it. It only runs the same weights on a larger canvas, which finds the ball in more frames and costs more CPU time. Pass `--imgsz 800` to keep the older, faster export. `--train --imgsz 1280` is the path that actually learns at 1280.
+
+When a frame has more than one ball box, the detector keeps one: the box nearest the previous sighting if that sighting is less than about half a second old, otherwise the higher score. A grass streak or a spare ball on the sideline does not stay as a second ball.
 
 ## Get the weights
 
@@ -39,6 +41,8 @@ The published checkpoint was trained at 800. Exporting it at 1280 does not retra
 python3 -m pip install ultralytics
 python3 scripts/fetch_football_model.py
 ```
+
+That writes a 1280 graph. An existing `models/football.onnx` exported at 800 still loads; re-export with `--force` to pick up the larger canvas.
 
 That downloads `best.pt` from [uisikdag/yolo-v8-football-players-detection](https://huggingface.co/uisikdag/yolo-v8-football-players-detection) and writes `models/football.onnx`. Restart the app. The profile combo on Auto picks that file up. `FOOTBALL_COACH_PROFILE=coco` or the COCO entry in the combo switches back to `models/yolov8n.onnx` without deleting the football file.
 
@@ -95,8 +99,8 @@ On the first 40 frames (1.6 s) of a 1920×1080, 25 fps broadcast wide shot, the 
 | COCO (`yolov8n.onnx`) | 640 | 0.35 / 0.15 | 2 | 11 | 0 | 0 | 2 of 40 | 11 of 40 |
 | Football (`football.onnx`) | 800 | 0.25 / 0.10 | 23 | 799 | 70 | 106 | 23 of 40 | 40 of 40 |
 
-That is the app's default for each profile, not a same-threshold ablation. The clip is the public file the [roboflow/sports](https://github.com/roboflow/sports) setup script downloads as `08fd33_0.mp4` (DFL Bundesliga Data Shootout). It is the same kind of broadcast the checkpoint was trained on, and some frames may already be in that set, so these counts show the detector working on this footage. They are not a held-out accuracy score. The video is not in this repo.
+That table is the older 800 export. The script now writes 1280 by default. The counts are the app's settings for each profile, not a same-threshold ablation. The clip is the public file the [roboflow/sports](https://github.com/roboflow/sports) setup script downloads as `08fd33_0.mp4` (DFL Bundesliga Data Shootout). It is the same kind of broadcast the checkpoint was trained on, and some frames may already be in that set, so these counts show the detector working on this footage. They are not a held-out accuracy score. The video is not in this repo.
 
 ## Limits
 
-The football model is still a single-camera detector. It misses some balls, especially motion blur and tight crops, and it sometimes calls a goalkeeper a player. Those players fall back to jersey colour. A lower ball threshold also lets in a few false balls; the tracker keeps one ball id across a short gap and does not leave a predicted ball in the output after that fill. Player ids used to break whenever two frames of the same person stopped overlapping. A lost player now stays matchable for about two seconds, by predicted position and shirt colour, and a short false box does not become a player. Two teammates in the same shirt can still swap if they cross while both are hidden. 1280 on CPU is much slower than the COCO nano model at 640. The output tensor has to be the raw YOLOv8 layout `[1, 4 + classes, N]` (or the swapped `[1, N, 4 + classes]`). Export with the default NMS left off.
+The football model is still a single-camera detector. It misses some balls, especially when the ball is against a player's feet or socks, and it sometimes calls a goalkeeper a player. Those players fall back to jersey colour. A lower ball threshold also lets in a few false balls; the detector keeps one ball box, and the tracker keeps that id across a short gap and does not leave a predicted ball in the output after that fill. Player ids used to break whenever two frames of the same person stopped overlapping. A lost player now stays matchable for about two seconds, by predicted position and shirt colour, and a short false box does not become a player. Two teammates in the same shirt can still swap if they cross while both are hidden. 1280 on CPU is slower than the same football weights at 800, and much slower than the COCO nano model at 640. The output tensor has to be the raw YOLOv8 layout `[1, 4 + classes, N]` (or the swapped `[1, N, 4 + classes]`). Export with the default NMS left off.

@@ -5,7 +5,7 @@ use super::config::{
     DEFAULT_INPUT_SIZE,
 };
 use super::letterbox::{letterbox_image, map_box_from_model, Letterbox};
-use super::{Detection, FrameDetections};
+use super::{Detection, FrameDetections, COCO_SPORTS_BALL};
 use crate::video_processor::VideoFrame;
 use anyhow::Result;
 use image::RgbImage;
@@ -19,7 +19,13 @@ pub struct YoloDetector {
     session: Session,
     config: DetectorConfig,
     note: String,
+    /// Last kept ball centre, used to drop a second ball-like box on the next frame.
+    last_ball: Option<(f32, f32)>,
+    ball_misses: u32,
 }
+
+/// A ball can jump this far between frames and still be the same ball.
+const BALL_CONTINUITY_PX: f32 = 180.0;
 
 impl YoloDetector {
     /// Create a new YOLO detector from an ONNX model file and a class/threshold config.
@@ -51,6 +57,8 @@ impl YoloDetector {
             session,
             config,
             note,
+            last_ball: None,
+            ball_misses: 0,
         })
     }
 
@@ -108,13 +116,25 @@ impl YoloDetector {
         drop(outputs);
 
         let output_view = output_array.view();
-        let detections = decode_predictions(
+        let mut detections = decode_predictions(
             &output_view,
             frame.image.width() as f32,
             frame.image.height() as f32,
             &letterbox,
             &self.config,
         );
+        let kept_ball = detections
+            .iter()
+            .any(|det| det.class_id == COCO_SPORTS_BALL);
+        self.last_ball = keep_one_ball(&mut detections, self.last_ball);
+        if kept_ball {
+            self.ball_misses = 0;
+        } else {
+            self.ball_misses = self.ball_misses.saturating_add(1);
+            if self.ball_misses > 12 {
+                self.last_ball = None;
+            }
+        }
 
         Ok(FrameDetections {
             frame_index: frame.index,
@@ -219,6 +239,70 @@ fn decode_predictions(
     raw_detections
 }
 
+/// Keep one ball. A larger input finds the match ball more often, and it also
+/// lights up the odd grass streak or spare ball. The box nearest the previous
+/// sighting wins when that sighting is recent; otherwise the higher score wins.
+fn keep_one_ball(
+    detections: &mut Vec<Detection>,
+    previous: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let ball_indices: Vec<usize> = detections
+        .iter()
+        .enumerate()
+        .filter(|(_, det)| det.class_id == COCO_SPORTS_BALL)
+        .map(|(index, _)| index)
+        .collect();
+    if ball_indices.is_empty() {
+        return previous;
+    }
+    let chosen = if ball_indices.len() == 1 {
+        ball_indices[0]
+    } else if let Some(prev) = previous {
+        let nearest = *ball_indices
+            .iter()
+            .min_by(|&&a, &&b| {
+                center_distance(detections[a].bbox.center(), prev)
+                    .total_cmp(&center_distance(detections[b].bbox.center(), prev))
+            })
+            .unwrap();
+        if center_distance(detections[nearest].bbox.center(), prev) <= BALL_CONTINUITY_PX {
+            nearest
+        } else {
+            *ball_indices
+                .iter()
+                .max_by(|&&a, &&b| {
+                    detections[a]
+                        .confidence
+                        .total_cmp(&detections[b].confidence)
+                })
+                .unwrap()
+        }
+    } else {
+        *ball_indices
+            .iter()
+            .max_by(|&&a, &&b| {
+                detections[a]
+                    .confidence
+                    .total_cmp(&detections[b].confidence)
+            })
+            .unwrap()
+    };
+    let kept = detections[chosen].bbox.center();
+    let mut index = 0;
+    detections.retain(|det| {
+        let keep = det.class_id != COCO_SPORTS_BALL || index == chosen;
+        index += 1;
+        keep
+    });
+    Some(kept)
+}
+
+fn center_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// `(features_are_axis_1, num_features, num_predictions)`.
 ///
 /// The feature axis is the small one (4 box values plus class scores). The test tensors are
@@ -297,6 +381,70 @@ mod tests {
     use crate::detection::letterbox::letterbox_params;
     use crate::detection::COCO_SPORTS_BALL;
     use ndarray::Array3;
+
+    fn ball_at(x: f32, y: f32, confidence: f32) -> Detection {
+        Detection {
+            bbox: crate::detection::BBox {
+                x1: x,
+                y1: y,
+                x2: x + 12.0,
+                y2: y + 12.0,
+            },
+            confidence,
+            class_id: COCO_SPORTS_BALL,
+            class_name: "Ball".to_string(),
+        }
+    }
+
+    fn player_at(x: f32, y: f32) -> Detection {
+        Detection {
+            bbox: crate::detection::BBox {
+                x1: x,
+                y1: y,
+                x2: x + 30.0,
+                y2: y + 70.0,
+            },
+            confidence: 0.8,
+            class_id: crate::detection::COCO_PERSON,
+            class_name: "Player".to_string(),
+        }
+    }
+
+    #[test]
+    fn one_ball_keeps_the_box_nearest_the_previous_sighting() {
+        let mut detections = vec![
+            player_at(100.0, 100.0),
+            ball_at(400.0, 200.0, 0.22),
+            ball_at(180.0, 210.0, 0.41),
+        ];
+        let kept = keep_one_ball(&mut detections, Some((186.0, 216.0)));
+        let balls: Vec<_> = detections
+            .iter()
+            .filter(|det| det.class_id == COCO_SPORTS_BALL)
+            .collect();
+        assert_eq!(
+            balls.len(),
+            1,
+            "a spare or false ball must not stay in the frame"
+        );
+        assert!((balls[0].bbox.center().0 - 186.0).abs() < 1.0);
+        assert_eq!(kept, Some(balls[0].bbox.center()));
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn one_ball_without_history_keeps_the_higher_score() {
+        let mut detections = vec![ball_at(40.0, 40.0, 0.18), ball_at(300.0, 220.0, 0.55)];
+        keep_one_ball(&mut detections, None);
+        assert_eq!(detections.len(), 1);
+        assert!((detections[0].confidence - 0.55).abs() < 1e-6);
+    }
 
     #[test]
     fn decode_maps_a_letterboxed_ball_and_drops_a_weak_player() {
