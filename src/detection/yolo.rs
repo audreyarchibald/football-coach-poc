@@ -123,6 +123,9 @@ impl YoloDetector {
             &letterbox,
             &self.config,
         );
+        // A larger canvas finds the match ball more often, and it also lights up
+        // a few flat grass patches. Those patches are not the ball.
+        drop_flat_grass_balls(&mut detections, &frame.image);
         let kept_ball = detections
             .iter()
             .any(|det| det.class_id == COCO_SPORTS_BALL);
@@ -237,6 +240,74 @@ fn decode_predictions(
     nms(&mut raw_detections, config.iou_threshold);
     debug!("Post-NMS: {} detections", raw_detections.len());
     raw_detections
+}
+
+/// Drop a ball box whose pixels are flat grass. A real ball is brighter than the
+/// pitch around it and is not a uniform green patch. The cut sits below the
+/// contrast of the balls kept on the broadcast clips, so a small white ball stays.
+fn drop_flat_grass_balls(detections: &mut Vec<Detection>, image: &RgbImage) {
+    detections.retain(|det| {
+        det.class_id != COCO_SPORTS_BALL || !ball_patch_is_flat_grass(image, &det.bbox)
+    });
+}
+
+fn ball_patch_is_flat_grass(image: &RgbImage, bbox: &crate::detection::BBox) -> bool {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let x1 = (bbox.x1.floor() as i32).clamp(0, width - 1);
+    let y1 = (bbox.y1.floor() as i32).clamp(0, height - 1);
+    let x2 = (bbox.x2.ceil() as i32).clamp(x1 + 1, width);
+    let y2 = (bbox.y2.ceil() as i32).clamp(y1 + 1, height);
+
+    let mut sum = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    let mut peak = 0.0f32;
+    let mut count = 0u32;
+    for y in y1..y2 {
+        for x in x1..x2 {
+            let value = luma(image.get_pixel(x as u32, y as u32));
+            sum += value;
+            sum_sq += value * value;
+            peak = peak.max(value);
+            count += 1;
+        }
+    }
+    if count < 4 {
+        return false;
+    }
+    let mean = sum / count as f32;
+    let variance = (sum_sq / count as f32 - mean * mean).max(0.0);
+    let std = variance.sqrt();
+
+    let pad = 6;
+    let sx1 = (x1 - pad).max(0);
+    let sy1 = (y1 - pad).max(0);
+    let sx2 = (x2 + pad).min(width);
+    let sy2 = (y2 + pad).min(height);
+    let mut surround_sum = 0.0f32;
+    let mut surround_count = 0u32;
+    for y in sy1..sy2 {
+        for x in sx1..sx2 {
+            if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                continue;
+            }
+            surround_sum += luma(image.get_pixel(x as u32, y as u32));
+            surround_count += 1;
+        }
+    }
+    let surround = if surround_count == 0 {
+        mean
+    } else {
+        surround_sum / surround_count as f32
+    };
+    std < 20.0 && (peak - surround) < 70.0
+}
+
+fn luma(pixel: &image::Rgb<u8>) -> f32 {
+    0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32
 }
 
 /// Keep one ball. A larger input finds the match ball more often, and it also
@@ -444,6 +515,65 @@ mod tests {
         keep_one_ball(&mut detections, None);
         assert_eq!(detections.len(), 1);
         assert!((detections[0].confidence - 0.55).abs() < 1e-6);
+    }
+
+    fn grass_frame() -> image::RgbImage {
+        image::RgbImage::from_pixel(80, 60, image::Rgb([46, 120, 52]))
+    }
+
+    #[test]
+    fn flat_grass_is_not_kept_as_the_ball() {
+        let image = grass_frame();
+        let mut detections = vec![player_at(10.0, 8.0), ball_at(40.0, 30.0, 0.16)];
+        drop_flat_grass_balls(&mut detections, &image);
+        assert!(
+            detections
+                .iter()
+                .all(|det| det.class_id != COCO_SPORTS_BALL),
+            "a flat grass patch must not stay labelled as the ball"
+        );
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_bright_ball_on_grass_is_kept() {
+        let mut image = grass_frame();
+        for y in 32..40 {
+            for x in 42..50 {
+                image.put_pixel(x, y, image::Rgb([230, 230, 225]));
+            }
+        }
+        let mut detections = vec![ball_at(40.0, 30.0, 0.18)];
+        drop_flat_grass_balls(&mut detections, &image);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].class_id, COCO_SPORTS_BALL);
+    }
+
+    #[test]
+    fn grass_ball_is_dropped_before_the_real_ball_is_chosen() {
+        let mut image = grass_frame();
+        for y in 22..30 {
+            for x in 22..30 {
+                image.put_pixel(x, y, image::Rgb([236, 236, 230]));
+            }
+        }
+        // The grass box sits on the previous sighting. The real ball is farther away
+        // and would lose if the grass box were still a candidate.
+        let mut detections = vec![ball_at(50.0, 30.0, 0.19), ball_at(20.0, 20.0, 0.14)];
+        drop_flat_grass_balls(&mut detections, &image);
+        keep_one_ball(&mut detections, Some((56.0, 36.0)));
+        let balls: Vec<_> = detections
+            .iter()
+            .filter(|det| det.class_id == COCO_SPORTS_BALL)
+            .collect();
+        assert_eq!(balls.len(), 1);
+        assert!((balls[0].bbox.center().0 - 26.0).abs() < 1.0);
     }
 
     #[test]
