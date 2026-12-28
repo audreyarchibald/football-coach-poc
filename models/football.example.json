@@ -3,5 +3,5 @@
   "model_path": "football.onnx",
   "conf_threshold": 0.25,
   "ball_conf_threshold": 0.10,
-  "input_size": 800
+  "input_size": 1280
 }

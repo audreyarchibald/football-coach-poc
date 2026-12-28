@@ -5,7 +5,7 @@ use super::config::{
     DEFAULT_INPUT_SIZE,
 };
 use super::letterbox::{letterbox_image, map_box_from_model, Letterbox};
-use super::{Detection, FrameDetections};
+use super::{Detection, FrameDetections, COCO_SPORTS_BALL};
 use crate::video_processor::VideoFrame;
 use anyhow::Result;
 use image::RgbImage;
@@ -19,7 +19,13 @@ pub struct YoloDetector {
     session: Session,
     config: DetectorConfig,
     note: String,
+    /// Last kept ball centre, used to drop a second ball-like box on the next frame.
+    last_ball: Option<(f32, f32)>,
+    ball_misses: u32,
 }
+
+/// A ball can jump this far between frames and still be the same ball.
+const BALL_CONTINUITY_PX: f32 = 180.0;
 
 impl YoloDetector {
     /// Create a new YOLO detector from an ONNX model file and a class/threshold config.
@@ -51,6 +57,8 @@ impl YoloDetector {
             session,
             config,
             note,
+            last_ball: None,
+            ball_misses: 0,
         })
     }
 
@@ -108,13 +116,31 @@ impl YoloDetector {
         drop(outputs);
 
         let output_view = output_array.view();
-        let detections = decode_predictions(
+        let mut detections = decode_predictions(
             &output_view,
             frame.image.width() as f32,
             frame.image.height() as f32,
             &letterbox,
             &self.config,
         );
+        // A larger canvas finds the match ball more often, and it also lights up
+        // a few flat grass patches, runoff marks, and thin line streaks.
+        // Those are not the ball.
+        drop_flat_grass_balls(&mut detections, &frame.image);
+        drop_runoff_marks(&mut detections, &frame.image);
+        drop_line_streak_balls(&mut detections, &frame.image);
+        let kept_ball = detections
+            .iter()
+            .any(|det| det.class_id == COCO_SPORTS_BALL);
+        self.last_ball = keep_one_ball(&mut detections, self.last_ball);
+        if kept_ball {
+            self.ball_misses = 0;
+        } else {
+            self.ball_misses = self.ball_misses.saturating_add(1);
+            if self.ball_misses > 12 {
+                self.last_ball = None;
+            }
+        }
 
         Ok(FrameDetections {
             frame_index: frame.index,
@@ -219,6 +245,291 @@ fn decode_predictions(
     raw_detections
 }
 
+/// Drop a ball box whose pixels are flat grass. A real ball is brighter than the
+/// pitch around it and is not a uniform green patch. The cut sits below the
+/// contrast of the balls kept on the broadcast clips, so a small white ball stays.
+fn drop_flat_grass_balls(detections: &mut Vec<Detection>, image: &RgbImage) {
+    detections.retain(|det| {
+        det.class_id != COCO_SPORTS_BALL || !ball_patch_is_flat_grass(image, &det.bbox)
+    });
+}
+
+fn ball_patch_is_flat_grass(image: &RgbImage, bbox: &crate::detection::BBox) -> bool {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let x1 = (bbox.x1.floor() as i32).clamp(0, width - 1);
+    let y1 = (bbox.y1.floor() as i32).clamp(0, height - 1);
+    let x2 = (bbox.x2.ceil() as i32).clamp(x1 + 1, width);
+    let y2 = (bbox.y2.ceil() as i32).clamp(y1 + 1, height);
+
+    let mut sum = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    let mut peak = 0.0f32;
+    let mut count = 0u32;
+    for y in y1..y2 {
+        for x in x1..x2 {
+            let value = luma(image.get_pixel(x as u32, y as u32));
+            sum += value;
+            sum_sq += value * value;
+            peak = peak.max(value);
+            count += 1;
+        }
+    }
+    if count < 4 {
+        return false;
+    }
+    let mean = sum / count as f32;
+    let variance = (sum_sq / count as f32 - mean * mean).max(0.0);
+    let std = variance.sqrt();
+
+    let pad = 6;
+    let sx1 = (x1 - pad).max(0);
+    let sy1 = (y1 - pad).max(0);
+    let sx2 = (x2 + pad).min(width);
+    let sy2 = (y2 + pad).min(height);
+    let mut surround_sum = 0.0f32;
+    let mut surround_count = 0u32;
+    for y in sy1..sy2 {
+        for x in sx1..sx2 {
+            if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                continue;
+            }
+            surround_sum += luma(image.get_pixel(x as u32, y as u32));
+            surround_count += 1;
+        }
+    }
+    let surround = if surround_count == 0 {
+        mean
+    } else {
+        surround_sum / surround_count as f32
+    };
+    std < 20.0 && (peak - surround) < 70.0
+}
+
+fn luma(pixel: &image::Rgb<u8>) -> f32 {
+    0.299 * pixel[0] as f32 + 0.587 * pixel[1] as f32 + 0.114 * pixel[2] as f32
+}
+
+/// Drop a ball box that sits on the runoff between the far boards and the
+/// touchline. Broadcast boards carry small bright marks, and the larger canvas
+/// sometimes calls one of those the ball. A real ball on the pitch is below
+/// that touchline, including a ball travelling along the far side.
+fn drop_runoff_marks(detections: &mut Vec<Detection>, image: &RgbImage) {
+    detections
+        .retain(|det| det.class_id != COCO_SPORTS_BALL || !ball_is_runoff_mark(image, &det.bbox));
+}
+
+fn ball_is_runoff_mark(image: &RgbImage, bbox: &crate::detection::BBox) -> bool {
+    let (cx, cy) = bbox.center();
+    let Some(board) = local_board_bottom(image, cx) else {
+        return false;
+    };
+    // The false marks sit in a narrow band just under the boards. A ball on
+    // the pitch, even near the far touchline, is lower than this band.
+    if cy <= board as f32 || cy >= board as f32 + 23.0 {
+        return false;
+    }
+    let Some(line) = touchline_below_boards(image, board, cx) else {
+        return false;
+    };
+    cy < line as f32
+}
+
+fn pixel_is_grass(pixel: &image::Rgb<u8>) -> bool {
+    let r = pixel[0] as i16;
+    let g = pixel[1] as i16;
+    let b = pixel[2] as i16;
+    g > r + 10 && g > b + 6 && g > 40
+}
+
+/// First row, under the far boards, where the strip around `cx` is grass.
+fn local_board_bottom(image: &RgbImage, cx: f32) -> Option<u32> {
+    let width = image.width();
+    let height = image.height();
+    if width < 8 || height < 80 {
+        return None;
+    }
+    let x1 = (cx as i32 - 30).clamp(0, width as i32 - 1) as u32;
+    let x2 = (cx as i32 + 30).clamp(x1 as i32 + 1, width as i32) as u32;
+    let y_end = height.min(400).saturating_sub(6);
+    for y in 50..y_end {
+        let mut grass = 0u32;
+        let mut count = 0u32;
+        for row in y..y + 6 {
+            for x in x1..x2 {
+                if pixel_is_grass(image.get_pixel(x, row)) {
+                    grass += 1;
+                }
+                count += 1;
+            }
+        }
+        if count > 0 && grass as f32 / count as f32 > 0.7 {
+            return Some(y);
+        }
+    }
+    None
+}
+
+/// A thin bright horizontal line just below the boards, sampled beside the box
+/// so the mark itself is not treated as the touchline.
+fn touchline_below_boards(image: &RgbImage, board: u32, cx: f32) -> Option<u32> {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    let mut spans: Vec<(i32, i32)> = Vec::new();
+    if cx as i32 - 40 > 20 {
+        spans.push(((cx as i32 - 220).max(10), cx as i32 - 40));
+    }
+    if cx as i32 + 40 < width - 20 {
+        spans.push((cx as i32 + 40, (cx as i32 + 220).min(width - 10)));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let y_end = (board as i32 + 36).min(height - 8);
+    let mut best_y = None;
+    let mut best = 0.0f32;
+    for y in (board as i32 + 8)..y_end {
+        let mut bright = 0u32;
+        let mut count = 0u32;
+        for &(x1, x2) in &spans {
+            for x in x1..x2 {
+                if x < 0 || x >= width || y < 3 || y + 3 >= height {
+                    continue;
+                }
+                let luma_here = luma(image.get_pixel(x as u32, y as u32));
+                let luma_up = luma(image.get_pixel(x as u32, (y - 3) as u32));
+                let luma_down = luma(image.get_pixel(x as u32, (y + 3) as u32));
+                if luma_here > luma_up + 12.0 && luma_here > luma_down + 12.0 && luma_here > 90.0 {
+                    bright += 1;
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        let frac = bright as f32 / count as f32;
+        if frac > best {
+            best = frac;
+            best_y = Some(y as u32);
+        }
+    }
+    if best < 0.28 {
+        None
+    } else {
+        best_y
+    }
+}
+
+/// Drop a ball box whose bright core is a thin horizontal streak. A pitch line
+/// can light up as a ball; a real ball, even a small one, is taller than that.
+fn drop_line_streak_balls(detections: &mut Vec<Detection>, image: &RgbImage) {
+    detections.retain(|det| {
+        det.class_id != COCO_SPORTS_BALL || !ball_patch_is_line_streak(image, &det.bbox)
+    });
+}
+
+fn ball_patch_is_line_streak(image: &RgbImage, bbox: &crate::detection::BBox) -> bool {
+    let width = image.width() as i32;
+    let height = image.height() as i32;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let x1 = (bbox.x1.floor() as i32).clamp(0, width - 1);
+    let y1 = (bbox.y1.floor() as i32).clamp(0, height - 1);
+    let x2 = (bbox.x2.ceil() as i32).clamp(x1 + 1, width);
+    let y2 = (bbox.y2.ceil() as i32).clamp(y1 + 1, height);
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    let mut bright = 0u32;
+    for y in y1..y2 {
+        for x in x1..x2 {
+            if luma(image.get_pixel(x as u32, y as u32)) > 150.0 {
+                bright += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if bright < 4 {
+        return false;
+    }
+    let bright_w = max_x - min_x + 1;
+    let bright_h = max_y - min_y + 1;
+    bright_h <= 3 && bright_w >= 8 && bright_w >= bright_h * 3
+}
+
+/// Keep one ball. A larger input finds the match ball more often, and it also
+/// lights up the odd grass streak or spare ball. The box nearest the previous
+/// sighting wins when that sighting is recent; otherwise the higher score wins.
+fn keep_one_ball(
+    detections: &mut Vec<Detection>,
+    previous: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    let ball_indices: Vec<usize> = detections
+        .iter()
+        .enumerate()
+        .filter(|(_, det)| det.class_id == COCO_SPORTS_BALL)
+        .map(|(index, _)| index)
+        .collect();
+    if ball_indices.is_empty() {
+        return previous;
+    }
+    let chosen = if ball_indices.len() == 1 {
+        ball_indices[0]
+    } else if let Some(prev) = previous {
+        let nearest = *ball_indices
+            .iter()
+            .min_by(|&&a, &&b| {
+                center_distance(detections[a].bbox.center(), prev)
+                    .total_cmp(&center_distance(detections[b].bbox.center(), prev))
+            })
+            .unwrap();
+        if center_distance(detections[nearest].bbox.center(), prev) <= BALL_CONTINUITY_PX {
+            nearest
+        } else {
+            *ball_indices
+                .iter()
+                .max_by(|&&a, &&b| {
+                    detections[a]
+                        .confidence
+                        .total_cmp(&detections[b].confidence)
+                })
+                .unwrap()
+        }
+    } else {
+        *ball_indices
+            .iter()
+            .max_by(|&&a, &&b| {
+                detections[a]
+                    .confidence
+                    .total_cmp(&detections[b].confidence)
+            })
+            .unwrap()
+    };
+    let kept = detections[chosen].bbox.center();
+    let mut index = 0;
+    detections.retain(|det| {
+        let keep = det.class_id != COCO_SPORTS_BALL || index == chosen;
+        index += 1;
+        keep
+    });
+    Some(kept)
+}
+
+fn center_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// `(features_are_axis_1, num_features, num_predictions)`.
 ///
 /// The feature axis is the small one (4 box values plus class scores). The test tensors are
@@ -297,6 +608,223 @@ mod tests {
     use crate::detection::letterbox::letterbox_params;
     use crate::detection::COCO_SPORTS_BALL;
     use ndarray::Array3;
+
+    fn ball_at(x: f32, y: f32, confidence: f32) -> Detection {
+        Detection {
+            bbox: crate::detection::BBox {
+                x1: x,
+                y1: y,
+                x2: x + 12.0,
+                y2: y + 12.0,
+            },
+            confidence,
+            class_id: COCO_SPORTS_BALL,
+            class_name: "Ball".to_string(),
+        }
+    }
+
+    fn player_at(x: f32, y: f32) -> Detection {
+        Detection {
+            bbox: crate::detection::BBox {
+                x1: x,
+                y1: y,
+                x2: x + 30.0,
+                y2: y + 70.0,
+            },
+            confidence: 0.8,
+            class_id: crate::detection::COCO_PERSON,
+            class_name: "Player".to_string(),
+        }
+    }
+
+    #[test]
+    fn one_ball_keeps_the_box_nearest_the_previous_sighting() {
+        let mut detections = vec![
+            player_at(100.0, 100.0),
+            ball_at(400.0, 200.0, 0.22),
+            ball_at(180.0, 210.0, 0.41),
+        ];
+        let kept = keep_one_ball(&mut detections, Some((186.0, 216.0)));
+        let balls: Vec<_> = detections
+            .iter()
+            .filter(|det| det.class_id == COCO_SPORTS_BALL)
+            .collect();
+        assert_eq!(
+            balls.len(),
+            1,
+            "a spare or false ball must not stay in the frame"
+        );
+        assert!((balls[0].bbox.center().0 - 186.0).abs() < 1.0);
+        assert_eq!(kept, Some(balls[0].bbox.center()));
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn one_ball_without_history_keeps_the_higher_score() {
+        let mut detections = vec![ball_at(40.0, 40.0, 0.18), ball_at(300.0, 220.0, 0.55)];
+        keep_one_ball(&mut detections, None);
+        assert_eq!(detections.len(), 1);
+        assert!((detections[0].confidence - 0.55).abs() < 1e-6);
+    }
+
+    fn grass_frame() -> image::RgbImage {
+        image::RgbImage::from_pixel(80, 60, image::Rgb([46, 120, 52]))
+    }
+
+    #[test]
+    fn flat_grass_is_not_kept_as_the_ball() {
+        let image = grass_frame();
+        let mut detections = vec![player_at(10.0, 8.0), ball_at(40.0, 30.0, 0.16)];
+        drop_flat_grass_balls(&mut detections, &image);
+        assert!(
+            detections
+                .iter()
+                .all(|det| det.class_id != COCO_SPORTS_BALL),
+            "a flat grass patch must not stay labelled as the ball"
+        );
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_bright_ball_on_grass_is_kept() {
+        let mut image = grass_frame();
+        for y in 32..40 {
+            for x in 42..50 {
+                image.put_pixel(x, y, image::Rgb([230, 230, 225]));
+            }
+        }
+        let mut detections = vec![ball_at(40.0, 30.0, 0.18)];
+        drop_flat_grass_balls(&mut detections, &image);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].class_id, COCO_SPORTS_BALL);
+    }
+
+    fn boards_and_touchline() -> image::RgbImage {
+        let mut image = image::RgbImage::from_pixel(360, 240, image::Rgb([46, 120, 52]));
+        for y in 0..48 {
+            for x in 0..360 {
+                image.put_pixel(x, y, image::Rgb([28, 28, 32]));
+            }
+        }
+        for y in 48..72 {
+            for x in 0..360 {
+                image.put_pixel(x, y, image::Rgb([62, 128, 64]));
+            }
+        }
+        for x in 0..360 {
+            image.put_pixel(x, 72, image::Rgb([230, 230, 230]));
+            image.put_pixel(x, 73, image::Rgb([220, 220, 220]));
+        }
+        image
+    }
+
+    fn paint_ball(image: &mut image::RgbImage, x0: u32, y0: u32) {
+        for y in y0..y0 + 8 {
+            for x in x0..x0 + 8 {
+                image.put_pixel(x, y, image::Rgb([236, 236, 230]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_between_the_boards_and_the_touchline_is_not_the_ball() {
+        let mut image = boards_and_touchline();
+        paint_ball(&mut image, 176, 56);
+        let mut detections = vec![player_at(20.0, 90.0), ball_at(174.0, 54.0, 0.18)];
+        drop_runoff_marks(&mut detections, &image);
+        assert!(
+            detections
+                .iter()
+                .all(|det| det.class_id != COCO_SPORTS_BALL),
+            "a bright mark on the runoff must not stay labelled as the ball"
+        );
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_ball_on_the_pitch_below_the_touchline_is_kept() {
+        let mut image = boards_and_touchline();
+        paint_ball(&mut image, 176, 110);
+        let mut detections = vec![ball_at(174.0, 108.0, 0.22)];
+        drop_runoff_marks(&mut detections, &image);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].class_id, COCO_SPORTS_BALL);
+    }
+
+    #[test]
+    fn a_thin_line_streak_is_not_kept_as_the_ball() {
+        let mut image = grass_frame();
+        for y in 30..33 {
+            for x in 24..36 {
+                image.put_pixel(x, y, image::Rgb([230, 230, 225]));
+            }
+        }
+        let mut detections = vec![Detection {
+            bbox: crate::detection::BBox {
+                x1: 22.0,
+                y1: 28.0,
+                x2: 38.0,
+                y2: 36.0,
+            },
+            confidence: 0.11,
+            class_id: COCO_SPORTS_BALL,
+            class_name: "Ball".to_string(),
+        }];
+        drop_line_streak_balls(&mut detections, &image);
+        assert!(
+            detections.is_empty(),
+            "a thin bright streak must not stay labelled as the ball"
+        );
+    }
+
+    #[test]
+    fn a_round_ball_is_not_treated_as_a_line_streak() {
+        let mut image = grass_frame();
+        paint_ball(&mut image, 30, 24);
+        let mut detections = vec![ball_at(28.0, 22.0, 0.20)];
+        drop_line_streak_balls(&mut detections, &image);
+        assert_eq!(detections.len(), 1);
+        assert_eq!(detections[0].class_id, COCO_SPORTS_BALL);
+    }
+
+    #[test]
+    fn grass_ball_is_dropped_before_the_real_ball_is_chosen() {
+        let mut image = grass_frame();
+        for y in 22..30 {
+            for x in 22..30 {
+                image.put_pixel(x, y, image::Rgb([236, 236, 230]));
+            }
+        }
+        // The grass box sits on the previous sighting. The real ball is farther away
+        // and would lose if the grass box were still a candidate.
+        let mut detections = vec![ball_at(50.0, 30.0, 0.19), ball_at(20.0, 20.0, 0.14)];
+        drop_flat_grass_balls(&mut detections, &image);
+        keep_one_ball(&mut detections, Some((56.0, 36.0)));
+        let balls: Vec<_> = detections
+            .iter()
+            .filter(|det| det.class_id == COCO_SPORTS_BALL)
+            .collect();
+        assert_eq!(balls.len(), 1);
+        assert!((balls[0].bbox.center().0 - 26.0).abs() < 1.0);
+    }
 
     #[test]
     fn decode_maps_a_letterboxed_ball_and_drops_a_weak_player() {
