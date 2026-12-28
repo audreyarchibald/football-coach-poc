@@ -698,7 +698,7 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
         return None;
     }
 
-    let mut best_wide: Option<AutoPitchCalibration> = None;
+    let mut best_wide: Option<(usize, AutoPitchCalibration)> = None;
     let mut best_circle: Option<AutoPitchCalibration> = None;
     let mut best_grass: Option<AutoPitchCalibration> = None;
     for index in sample_calibration_frames(frames.len()) {
@@ -709,10 +709,10 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
             CalibrationBasis::PitchLines => {
                 let replace = best_wide
                     .as_ref()
-                    .map(|current| auto.confidence > current.confidence)
+                    .map(|(_, current)| auto.confidence > current.confidence)
                     .unwrap_or(true);
                 if replace {
-                    best_wide = Some(auto);
+                    best_wide = Some((index, auto));
                 }
             }
             CalibrationBasis::CenterCircle => {
@@ -737,15 +737,26 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
     }
 
     // A penalty box or goal line spans the pitch. Prefer that over a centre-circle
-    // fit, even when the circle frame scores a little higher.
-    if let Some(lines) = best_wide {
-        if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE {
+    // fit, even when the circle frame scores a little higher. A box front that
+    // does not cover both corners can stretch the mapped width well past 68 m.
+    // Keep that fit only when the painted touchlines still measure near 68 m.
+    if let Some((index, lines)) = best_wide {
+        let width_ok = estimated_pitch_width_m(&frames[index].image, &lines.calibration)
+            .map(|width| (62.0..74.0).contains(&width))
+            .unwrap_or(true);
+        if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE && width_ok {
             log::info!(
                 "Pitch calibration: white lines {:.0}% confidence, mean error {:.2} m",
                 lines.confidence * 100.0,
                 lines.mean_error_m
             );
             return Some(lines);
+        }
+        if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE && !width_ok {
+            log::info!(
+                "Pitch calibration: white lines {:.0}% but the painted width is not near 68 m",
+                lines.confidence * 100.0
+            );
         }
     }
     if let Some(circle) = best_circle {
@@ -766,6 +777,137 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
         );
     }
     best_grass
+}
+
+/// Width between the painted touchlines, in metres, under this mapping.
+///
+/// The homography assigns the lines it used to y = 0 and y = 68. If those
+/// lines were advertising boards, the painted touchlines land inside that
+/// span and this value comes out away from 68.
+pub fn estimated_pitch_width_m(
+    image: &RgbImage,
+    calibration: &HomographyCalibration,
+) -> Option<f64> {
+    let mapper = crate::pitch_mapping::PitchMapper::from_calibration(calibration.clone()).ok()?;
+    let mut widths = Vec::new();
+    let step = (image.width() / 24).max(8);
+    let mut x = step;
+    while x + step < image.width() {
+        if let (Some(top), Some(bottom)) = (
+            first_paint_from_top(image, x),
+            first_paint_from_bottom(image, x),
+        ) {
+            let y_top = mapper.image_to_pitch(x as f64, top).y;
+            let y_bottom = mapper.image_to_pitch(x as f64, bottom).y;
+            let width = (y_bottom - y_top).abs();
+            if width.is_finite() && width > 20.0 && width < 120.0 {
+                widths.push(width);
+            }
+        }
+        x += step;
+    }
+    if widths.len() < 3 {
+        return None;
+    }
+    widths.sort_by(|a, b| a.total_cmp(b));
+    Some(widths[widths.len() / 2])
+}
+
+fn first_paint_from_top(image: &RgbImage, x: u32) -> Option<f64> {
+    let grass = grass_span_for_width(image)?;
+    let mut y = grass.0.max(2);
+    let limit = (grass.0 + 48).min(image.height().saturating_sub(3));
+    let mut first = None;
+    while y <= limit {
+        if paint_at(image, x, y) && grass_near(image, x, y, 1) {
+            first = Some(y);
+            break;
+        }
+        y += 1;
+    }
+    let first = first?;
+    // A board edge can be the first bright row. The painted touchline is the
+    // next line inward when the two sit close together.
+    let mut inner = first + 1;
+    let inner_limit = (first + 28).min(limit);
+    while inner <= inner_limit {
+        if paint_at(image, x, inner) && grass_near(image, x, inner, 1) {
+            return Some(inner as f64);
+        }
+        inner += 1;
+    }
+    Some(first as f64)
+}
+
+fn first_paint_from_bottom(image: &RgbImage, x: u32) -> Option<f64> {
+    let grass = grass_span_for_width(image)?;
+    let mut y = grass.1.min(image.height().saturating_sub(3));
+    let limit = grass.1.saturating_sub(48);
+    let mut first = None;
+    while y >= limit && y > 2 {
+        if paint_at(image, x, y) && grass_near(image, x, y, -1) {
+            first = Some(y);
+            break;
+        }
+        y -= 1;
+    }
+    let first = first?;
+    let mut inner = first.saturating_sub(1);
+    let inner_limit = first.saturating_sub(28).max(limit);
+    while inner >= inner_limit && inner > 2 {
+        if paint_at(image, x, inner) && grass_near(image, x, inner, -1) {
+            return Some(inner as f64);
+        }
+        inner = inner.saturating_sub(1);
+    }
+    Some(first as f64)
+}
+
+fn grass_span_for_width(image: &RgbImage) -> Option<(u32, u32)> {
+    let width = image.width() as usize;
+    let min_green = (width as f32 * 0.18) as usize;
+    let mut top = None;
+    let mut bottom = None;
+    for y in 0..image.height() as usize {
+        let green = (0..width)
+            .step_by(2)
+            .filter(|&x| is_pitch_green(image.get_pixel(x as u32, y as u32).0))
+            .count();
+        if green * 2 >= min_green {
+            top.get_or_insert(y as u32);
+            bottom = Some(y as u32);
+        }
+    }
+    match (top, bottom) {
+        (Some(top), Some(bottom)) if bottom > top + 8 => Some((top, bottom)),
+        _ => None,
+    }
+}
+
+fn paint_at(image: &RgbImage, x: u32, y: u32) -> bool {
+    let pixel = image.get_pixel(x, y).0;
+    if is_pitch_line(pixel) {
+        return true;
+    }
+    let r = pixel[0] as i32;
+    let g = pixel[1] as i32;
+    let b = pixel[2] as i32;
+    let luma = (r + g + b) / 3;
+    let chroma = (r - g).abs().max((g - b).abs()).max((r - b).abs());
+    luma > 140 && chroma < 80 && g + 6 >= r
+}
+
+fn grass_near(image: &RgbImage, x: u32, y: u32, dir: i32) -> bool {
+    for step in 2..10 {
+        let yy = y as i32 + dir * step;
+        if yy < 0 || yy >= image.height() as i32 {
+            return false;
+        }
+        if is_pitch_green(image.get_pixel(x, yy as u32).0) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A finished manual 4-landmark setup wins over any automatic fit.
@@ -791,7 +933,9 @@ fn sample_calibration_frames(len: usize) -> Vec<usize> {
     if len <= 4 {
         return (0..len).collect();
     }
-    [0.2, 0.45, 0.7, 0.9]
+    // Include the opening frames. A wide kickoff view can show both penalty
+    // areas, and the old 20% start skipped it.
+    [0.0, 0.08, 0.2, 0.35, 0.5, 0.65, 0.8, 0.92]
         .into_iter()
         .map(|fraction| ((len - 1) as f64 * fraction).round() as usize)
         .fold(Vec::new(), |mut indices, index| {
@@ -1155,6 +1299,307 @@ mod tests {
         assert!(
             (gap - 20.0).abs() < 3.0,
             "a 20 m gap across the circle came back as {gap:.1} m"
+        );
+    }
+
+    fn paint_image_hline(image: &mut RgbImage, y: u32, color: [u8; 3]) {
+        if y >= image.height() {
+            return;
+        }
+        for x in 0..image.width() {
+            image.put_pixel(x, y, Rgb(color));
+            if y + 1 < image.height() {
+                image.put_pixel(x, y + 1, Rgb(color));
+            }
+        }
+    }
+
+    #[test]
+    fn a_penalty_arc_does_not_widen_the_centre_circle() {
+        // The arc sits farther from the halfway line than the circle. Walking
+        // out to the farthest paint treats that arc as the circle and shrinks
+        // every distance that uses the 9.15 m radius.
+        let mut image = synthetic_midfield_frame();
+        // The synthetic midfield crop starts at x=30, so a model penalty arc
+        // is off screen. Paint a ridge farther out than the circle, the way
+        // the arc and the box front sit beyond the circle on the real clips.
+        let (left_u, left_v) = project_midfield(
+            PITCH_LENGTH / 2.0 - crate::pitch_mapping::CENTER_CIRCLE_RADIUS,
+            PITCH_WIDTH / 2.0,
+        );
+        let (right_u, right_v) = project_midfield(
+            PITCH_LENGTH / 2.0 + crate::pitch_mapping::CENTER_CIRCLE_RADIUS,
+            PITCH_WIDTH / 2.0,
+        );
+        draw_image_line(
+            &mut image,
+            left_u - 28.0,
+            left_v - 10.0,
+            left_u - 28.0,
+            left_v + 10.0,
+        );
+        draw_image_line(
+            &mut image,
+            right_u + 28.0,
+            right_v - 10.0,
+            right_u + 28.0,
+            right_v + 10.0,
+        );
+        let auto = calibrate_image(&image).expect("arc frame should calibrate");
+        assert!(
+            auto.used_pitch_lines,
+            "the circle should still be measured, confidence {}",
+            auto.confidence
+        );
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        let (u1, v1) = project_midfield(42.0, 34.0);
+        let (u2, v2) = project_midfield(62.0, 34.0);
+        let gap = (mapper.image_to_pitch(u1, v1).x - mapper.image_to_pitch(u2, v2).x).abs();
+        assert!(
+            (gap - 20.0).abs() < 3.0,
+            "a 20 m gap across the circle came back as {gap:.1} m"
+        );
+        let (cu, cv) = project_midfield(PITCH_LENGTH / 2.0, PITCH_WIDTH / 2.0);
+        let centre = mapper.image_to_pitch(cu, cv);
+        assert!(
+            (centre.x - PITCH_LENGTH / 2.0).abs() < 2.5
+                && (centre.y - PITCH_WIDTH / 2.0).abs() < 2.5,
+            "the centre spot came back as ({:.1}, {:.1})",
+            centre.x,
+            centre.y
+        );
+    }
+
+    #[test]
+    fn a_board_just_outside_the_touchline_is_not_the_touchline() {
+        let mut image = synthetic_midfield_frame();
+        let (_, near_v) = project_midfield(52.5, PITCH_WIDTH);
+        // Real boards sit a short runoff beyond the painted line, and the
+        // runoff is often still green. Taking the outer edge stretched the
+        // mapped width on the Stuttgart clip.
+        let board_near = (near_v.round() as i32 + 18).min(image.height() as i32 - 2) as u32;
+        for y in (near_v.round() as u32).saturating_add(1)..=board_near {
+            for x in 0..image.width() {
+                if image.get_pixel(x, y).0[1] < 80 {
+                    image.put_pixel(x, y, Rgb([32, 130, 46]));
+                }
+            }
+        }
+        paint_image_hline(&mut image, board_near, [230, 230, 230]);
+        let auto = calibrate_image(&image).expect("board frame should still calibrate");
+        assert!(auto.used_pitch_lines, "confidence {}", auto.confidence);
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        let (u_far, v_far) = project_midfield(52.5, 0.0);
+        let (u_near, v_near) = project_midfield(52.5, PITCH_WIDTH);
+        let width =
+            (mapper.image_to_pitch(u_far, v_far).y - mapper.image_to_pitch(u_near, v_near).y).abs();
+        assert!(
+            (width - PITCH_WIDTH).abs() < 3.0,
+            "painted touchlines should stay about 68 m apart, got {width:.1} m"
+        );
+    }
+
+    #[test]
+    fn a_second_fit_of_the_halfway_line_is_not_a_goal_line() {
+        let mut image = synthetic_midfield_frame();
+        // A second nearly vertical fit a few pixels off the halfway line is
+        // the same painted line, not a goal line 52.5 m away.
+        let (u_top, v_top) = project_midfield(PITCH_LENGTH / 2.0, 0.0);
+        let (u_bot, v_bot) = project_midfield(PITCH_LENGTH / 2.0, PITCH_WIDTH);
+        draw_image_line(&mut image, u_top + 18.0, v_top, u_bot + 18.0, v_bot);
+        let auto = calibrate_image(&image).expect("duplicate halfway should still calibrate");
+        assert!(
+            auto.used_pitch_lines,
+            "a duplicate halfway fit should not destroy the circle fit, confidence {}",
+            auto.confidence
+        );
+        let mapper = PitchMapper::from_calibration(auto.calibration.clone()).unwrap();
+        let (u, v) = project_midfield(52.5, 34.0);
+        let centre = mapper.image_to_pitch(u, v);
+        assert!(
+            centre.x.is_finite()
+                && centre.y.is_finite()
+                && (centre.x - 52.5).abs() < 4.0
+                && (centre.y - 34.0).abs() < 4.0,
+            "centre mapped to ({:.1}, {:.1}), landmarks {}",
+            centre.x,
+            centre.y,
+            auto.calibration.line_correspondences.len()
+        );
+        for pair in &auto.calibration.line_correspondences {
+            assert!(
+                pair.pitch.x > 1.0 && pair.pitch.x < PITCH_LENGTH - 1.0
+                    || (pair.pitch.x - 52.5).abs() < 1.0,
+                "a midfield frame should not invent a goal line at x={:.1}",
+                pair.pitch.x
+            );
+        }
+    }
+
+    fn draw_image_line(image: &mut RgbImage, x0: f64, y0: f64, x1: f64, y1: f64) {
+        let steps = (x1 - x0).hypot(y1 - y0).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            paint_disk(
+                image,
+                x0 + (x1 - x0) * t,
+                y0 + (y1 - y0) * t,
+                1.2,
+                [244, 244, 244],
+            );
+        }
+    }
+
+    #[test]
+    fn advertising_boards_are_not_used_as_touchlines() {
+        let mut image = synthetic_midfield_frame();
+        let (far_u, far_v) = project_midfield(52.5, 0.0);
+        let (near_u, near_v) = project_midfield(52.5, PITCH_WIDTH);
+        let _ = (far_u, near_u);
+        // A bright board edge sits outside the painted touchlines, the way a
+        // stadium board sits beyond the runoff. The old fit took the outermost
+        // long horizontal line, so the mapped width grew past 68 m.
+        let board_far = (far_v.round() as i32 - 18).max(1) as u32;
+        let board_near = (near_v.round() as i32 + 18).min(image.height() as i32 - 2) as u32;
+        paint_image_hline(&mut image, board_far, [230, 230, 230]);
+        paint_image_hline(&mut image, board_near, [230, 230, 230]);
+
+        let auto = calibrate_image(&image).expect("board frame should still calibrate");
+        assert!(
+            auto.used_pitch_lines,
+            "boards should not knock the fit back to grass, confidence {}",
+            auto.confidence
+        );
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        let (u_far, v_far) = project_midfield(52.5, 0.0);
+        let (u_near, v_near) = project_midfield(52.5, PITCH_WIDTH);
+        let width =
+            (mapper.image_to_pitch(u_far, v_far).y - mapper.image_to_pitch(u_near, v_near).y).abs();
+        assert!(
+            (width - PITCH_WIDTH).abs() < 3.0,
+            "painted touchlines should stay about 68 m apart, got {width:.1} m"
+        );
+        let (u1, v1) = project_midfield(42.0, 34.0);
+        let (u2, v2) = project_midfield(62.0, 34.0);
+        let gap = (mapper.image_to_pitch(u1, v1).x - mapper.image_to_pitch(u2, v2).x).abs();
+        assert!(
+            (gap - 20.0).abs() < 3.0,
+            "a 20 m gap across the circle came back as {gap:.1} m"
+        );
+    }
+
+    fn frame_from_image(index: u64, image: RgbImage) -> crate::video_processor::VideoFrame {
+        crate::video_processor::VideoFrame {
+            index,
+            timestamp_secs: index as f64 / 25.0,
+            image,
+        }
+    }
+
+    #[test]
+    fn clip_calibration_uses_an_early_frame_that_shows_a_penalty_box() {
+        // The old sampler started at 20% of the clip, so a wide opening view
+        // with both penalty areas was never scored.
+        let wide = synthetic_broadcast_frame();
+        let mid = synthetic_midfield_frame();
+        let mut frames = vec![frame_from_image(0, wide)];
+        for index in 1..20 {
+            frames.push(frame_from_image(index, mid.clone()));
+        }
+        let auto = auto_calibrate_frames(&frames).expect("clip should calibrate");
+        assert_eq!(
+            auto.calibration.basis,
+            CalibrationBasis::PitchLines,
+            "a penalty-box frame at the start of the clip should beat a later centre-circle fit, confidence {}",
+            auto.confidence
+        );
+        assert!(auto.confidence >= MIN_RELIABLE_LINE_CONFIDENCE);
+    }
+
+    fn draw_left_penalty_arc(image: &mut RgbImage) {
+        // Left penalty arc, centre at the left penalty spot. Only the right
+        // half of that arc sits inside this midfield crop (x from 30 to 78).
+        let spot_x = crate::pitch_mapping::PENALTY_SPOT_DISTANCE;
+        let radius = crate::pitch_mapping::CENTER_CIRCLE_RADIUS;
+        let steps = 80;
+        for i in 0..steps {
+            let a0 = -1.2 + 2.4 * i as f64 / steps as f64;
+            let a1 = -1.2 + 2.4 * (i + 1) as f64 / steps as f64;
+            let p0 = (
+                spot_x + radius * a0.cos(),
+                PITCH_WIDTH / 2.0 + radius * a0.sin(),
+            );
+            let p1 = (
+                spot_x + radius * a1.cos(),
+                PITCH_WIDTH / 2.0 + radius * a1.sin(),
+            );
+            if p0.0 >= 30.0 && p0.0 <= 78.0 && p1.0 >= 30.0 && p1.0 <= 78.0 {
+                draw_midfield_segment(image, p0, p1);
+            }
+        }
+    }
+
+    fn flip_horizontal(image: &RgbImage) -> RgbImage {
+        let mut flipped = RgbImage::new(image.width(), image.height());
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                flipped.put_pixel(image.width() - 1 - x, y, *image.get_pixel(x, y));
+            }
+        }
+        flipped
+    }
+
+    #[test]
+    fn a_visible_penalty_arc_orients_the_left_goal() {
+        let mut image = synthetic_midfield_frame();
+        draw_left_penalty_arc(&mut image);
+        let auto = calibrate_image(&image).expect("arc frame should calibrate");
+        assert!(auto.used_pitch_lines, "confidence {}", auto.confidence);
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        let (u_left, v_left) = project_midfield(36.0, 34.0);
+        let (u_right, v_right) = project_midfield(70.0, 34.0);
+        let left = mapper.image_to_pitch(u_left, v_left);
+        let right = mapper.image_to_pitch(u_right, v_right);
+        assert!(
+            left.x < right.x,
+            "the penalty arc is on the left, so image-left should be the left goal, got left {:.1} right {:.1}",
+            left.x,
+            right.x
+        );
+        assert!(
+            left.x < PITCH_LENGTH / 2.0 && right.x > PITCH_LENGTH / 2.0,
+            "oriented points should stay on their own halves, left {:.1} right {:.1}",
+            left.x,
+            right.x
+        );
+    }
+
+    #[test]
+    fn a_penalty_arc_on_the_right_of_the_picture_maps_to_the_right_goal() {
+        // Markings are the same at both ends, so the diagram follows the
+        // picture: the goal on the right of the frame is the right goal.
+        // The arc is what anchors that end. The circle alone cannot.
+        let mut image = synthetic_midfield_frame();
+        draw_left_penalty_arc(&mut image);
+        let image = flip_horizontal(&image);
+        let auto = calibrate_image(&image).expect("flipped arc frame should calibrate");
+        assert!(auto.used_pitch_lines, "confidence {}", auto.confidence);
+        let mapper = PitchMapper::from_calibration(auto.calibration).unwrap();
+        let (u_left, v_left) = project_midfield(36.0, 34.0);
+        let (u_right, v_right) = project_midfield(70.0, 34.0);
+        let width = image.width() as f64;
+        let arc_side = mapper.image_to_pitch(width - 1.0 - u_left, v_left);
+        let other_side = mapper.image_to_pitch(width - 1.0 - u_right, v_right);
+        assert!(
+            arc_side.x > other_side.x,
+            "the arc is on the right of the picture, so that side should be the right goal, got arc-side {:.1} other-side {:.1}",
+            arc_side.x,
+            other_side.x
+        );
+        assert!(
+            arc_side.x > PITCH_LENGTH / 2.0,
+            "the visible arc should land in the right half, got {:.1}",
+            arc_side.x
         );
     }
 

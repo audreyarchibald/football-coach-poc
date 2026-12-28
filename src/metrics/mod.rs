@@ -115,6 +115,8 @@ pub fn compute_all_metrics(
     let measurements_are_approximate = mapper.calibration.basis.measurements_are_approximate();
     let measurement_note = if measurements_are_approximate {
         "Distances, thirds, and speeds are approximate. The mapping is the visible grass, not measured pitch markings.".to_string()
+    } else if mapper.calibration.basis == crate::pitch_mapping::CalibrationBasis::CenterCircle {
+        "The scale is the centre circle. Positions toward a goal that is off screen are extrapolated and less reliable. Which goal is left or right follows the picture unless a penalty arc or box is visible.".to_string()
     } else {
         String::new()
     };

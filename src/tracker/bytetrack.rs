@@ -34,6 +34,10 @@ struct TrackState {
     hits: u32, // total matched detections
     /// Running torso colour. `None` until a usable crop is seen.
     colour: Option<Lab>,
+    /// Consecutive frames whose crop disagreed with the settled shirt.
+    colour_misses: u32,
+    /// Last matched centre, used so a crossing keeps each player's path.
+    last_center: (f32, f32),
 }
 
 impl TrackState {
@@ -81,7 +85,17 @@ impl TrackState {
         self.class_name = det.class_name.clone();
         self.time_since_update = 0;
         self.hits += 1;
+        self.last_center = (new_cx, new_cy);
         if let Some(next) = colour {
+            let mismatch = self
+                .colour
+                .map(|prev| prev.dist(next) > COLOUR_MISMATCH)
+                .unwrap_or(false);
+            if mismatch && self.hits >= 4 {
+                self.colour_misses = self.colour_misses.saturating_add(1);
+            } else {
+                self.colour_misses = 0;
+            }
             self.colour = Some(match self.colour {
                 // One occluded crop should not drag a settled shirt toward the other team.
                 Some(prev) if prev.dist(next) > 40.0 && self.hits >= 4 => prev,
@@ -274,6 +288,8 @@ impl ByteTracker {
             time_since_update: 0,
             hits: 1,
             colour,
+            colour_misses: 0,
+            last_center: det.bbox.center(),
         });
         self.next_id += 1;
     }
@@ -372,11 +388,30 @@ impl ByteTracker {
             let colour_dist = track_lab.dist(det_lab);
             if colour_dist <= COLOUR_MISMATCH {
                 score += 3.0 * (1.0 - colour_dist / COLOUR_MISMATCH);
-            } else if track.time_since_update >= 2 {
-                // Large enough that a farther player in the same shirt wins over
-                // a nearer player in the other shirt, including when the boxes overlap.
-                // A high-IoU match with nobody else around still scores above zero.
+            } else if track.colour_misses >= 2 && track.hits >= 4 {
+                // The shirt has disagreed for two frames. This is a different
+                // player, even if the box is still in the same place.
+                return None;
+            } else {
+                // Shirt colour decides even while the boxes still overlap.
+                // Waiting for a lost gap let two kits swap ids in the cross.
                 score -= 3.5;
+            }
+        }
+        // Keep the path. Two players in the same kit are separated by where
+        // each one was heading, not by shirt colour.
+        let (dx, dy) = det.bbox.center();
+        let (lx, ly) = track.last_center;
+        let step_x = dx - lx;
+        let step_y = dy - ly;
+        let speed =
+            (track.velocity.0 * track.velocity.0 + track.velocity.1 * track.velocity.1).sqrt();
+        if speed > 1.5 {
+            let step = (step_x * step_x + step_y * step_y).sqrt();
+            if step > 1.0 {
+                let align =
+                    (step_x * track.velocity.0 + step_y * track.velocity.1) / (step * speed);
+                score += 1.6 * align;
             }
         }
         (score > 0.0).then_some(score)
@@ -1069,6 +1104,116 @@ mod tests {
             colours.push(vec![Some(later)]);
         }
         (frames, colours)
+    }
+
+    #[test]
+    fn overlapping_players_in_different_shirts_do_not_swap_ids() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // Two players walk through each other. Boxes overlap in the middle.
+        // Shirt colour has to decide the ids even while the boxes still overlap.
+        for index in 0..12 {
+            let shift = index as f32 * 8.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(40.0 + shift, 40.0)),
+                    player(0.9, body(128.0 - shift, 40.0)),
+                ],
+            ));
+            colours.push(vec![Some(red()), Some(blue())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - (x + 20.0)).abs() < 28.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_red = id_at(&result.frame_tracks[0], 40.0);
+        let start_blue = id_at(&result.frame_tracks[0], 128.0);
+        let end_red = id_at(&result.frame_tracks[11], 40.0 + 11.0 * 8.0);
+        let end_blue = id_at(&result.frame_tracks[11], 128.0 - 11.0 * 8.0);
+        assert_eq!(
+            start_red, end_red,
+            "the red shirt should keep its id through the cross"
+        );
+        assert_eq!(
+            start_blue, end_blue,
+            "the blue shirt should keep its id through the cross"
+        );
+        assert_ne!(start_red, start_blue);
+    }
+
+    #[test]
+    fn same_kit_players_keep_ids_when_they_cross() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // Both shirts are red. Colour cannot separate them. Each player keeps
+        // walking the same way, so the ids have to follow the paths.
+        for index in 0..12 {
+            let shift = index as f32 * 8.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(40.0 + shift, 40.0)),
+                    player(0.9, body(128.0 - shift, 40.0)),
+                ],
+            ));
+            colours.push(vec![Some(red()), Some(red())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - (x + 20.0)).abs() < 28.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_left = id_at(&result.frame_tracks[0], 40.0);
+        let start_right = id_at(&result.frame_tracks[0], 128.0);
+        let end_from_left = id_at(&result.frame_tracks[11], 40.0 + 11.0 * 8.0);
+        let end_from_right = id_at(&result.frame_tracks[11], 128.0 - 11.0 * 8.0);
+        assert_eq!(
+            start_left, end_from_left,
+            "the player who started on the left should keep that id after the cross"
+        );
+        assert_eq!(
+            start_right, end_from_right,
+            "the player who started on the right should keep that id after the cross"
+        );
+        assert_ne!(start_left, start_right);
+    }
+
+    #[test]
+    fn a_track_that_changes_shirt_does_not_keep_the_old_id() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        for index in 0..6 {
+            frames.push(frame(index, vec![player(0.9, body(80.0, 40.0))]));
+            colours.push(vec![Some(red())]);
+        }
+        // Same box, other kit, as when two players cross and the ids stick to
+        // the wrong shirts. The old id must not follow the new shirt.
+        for index in 6..12 {
+            frames.push(frame(index, vec![player(0.9, body(82.0, 40.0))]));
+            colours.push(vec![Some(blue())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let first = player_ids(&result.frame_tracks[2]);
+        let last = player_ids(&result.frame_tracks[10]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(last.len(), 1);
+        assert_ne!(
+            first[0], last[0],
+            "a persistent shirt change is a different player, ids {first:?} then {last:?}"
+        );
     }
 
     #[test]

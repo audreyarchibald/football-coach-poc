@@ -75,7 +75,7 @@ pub fn generate_text_report(
         "Generated: {}\n",
         chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
     ));
-    if metrics.measurements_are_approximate {
+    if !metrics.measurement_note.is_empty() {
         report.push_str(&format!("\n{}\n", metrics.measurement_note));
     }
     report.push('\n');

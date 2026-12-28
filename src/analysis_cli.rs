@@ -75,7 +75,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &analysis.insights,
     )?;
 
-    print_report(&video_path, &info, frames.len(), &analysis);
+    print_report(&video_path, &info, &frames, &analysis);
     print_events_tab(&analysis.metrics);
 
     if let Some(dir) = flag(args, "--annotate") {
@@ -140,9 +140,10 @@ fn resolve_detector(
 fn print_report(
     video: &Path,
     info: &crate::video_processor::VideoInfo,
-    decoded: usize,
+    frames: &[VideoFrame],
     analysis: &crate::pipeline::LoadedClipAnalysis,
 ) {
+    let decoded = frames.len();
     let metrics = &analysis.metrics;
     let coach = &metrics.coach_metrics;
     println!("video: {}", video.display());
@@ -171,6 +172,20 @@ fn print_report(
         "line_landmarks: {}",
         analysis.calibration.line_correspondences.len()
     );
+    let mut widths = Vec::new();
+    let step = (frames.len() / 8).max(1);
+    for frame in frames.iter().step_by(step) {
+        if let Some(width) =
+            crate::pitch_awareness::estimated_pitch_width_m(&frame.image, &analysis.calibration)
+        {
+            widths.push(width);
+        }
+    }
+    if !widths.is_empty() {
+        widths.sort_by(|a, b| a.total_cmp(b));
+        println!("estimated_pitch_width_m: {:.1}", widths[widths.len() / 2]);
+    }
+    print_attacking_direction(&analysis);
     println!(
         "measurements_are_approximate: {}",
         metrics.measurements_are_approximate
@@ -346,6 +361,80 @@ fn print_report(
     println!("passes_intercepted: {intercepted}");
     println!("passes_unknown: {unknown}");
     println!("shots: {}", metrics.events.shots.len());
+}
+
+fn print_attacking_direction(analysis: &crate::pipeline::LoadedClipAnalysis) {
+    let coach = &analysis.metrics.coach_metrics;
+    let mapper = &analysis.mapper;
+    let tracks = &analysis.tracking.frame_tracks;
+    if tracks.is_empty() {
+        return;
+    }
+    let mid = tracks.len() / 2;
+    let first = team_mean_x(&tracks[..mid.max(1)], mapper, &coach.team_assignments);
+    let second = team_mean_x(&tracks[mid..], mapper, &coach.team_assignments);
+    let label = |team: crate::metrics::coach::TeamId| team_label(team, coach);
+    for team in [
+        crate::metrics::coach::TeamId::TeamA,
+        crate::metrics::coach::TeamId::TeamB,
+    ] {
+        let (Some(a), Some(b)) = (first.get(&team), second.get(&team)) else {
+            continue;
+        };
+        println!(
+            "team_mean_x: {} first_half {:.1} second_half {:.1}",
+            label(team),
+            a,
+            b
+        );
+    }
+    if let (Some(a1), Some(b1), Some(a2), Some(b2)) = (
+        first.get(&crate::metrics::coach::TeamId::TeamA),
+        first.get(&crate::metrics::coach::TeamId::TeamB),
+        second.get(&crate::metrics::coach::TeamId::TeamA),
+        second.get(&crate::metrics::coach::TeamId::TeamB),
+    ) {
+        let first_a_right = a1 >= b1;
+        let second_a_right = a2 >= b2;
+        println!(
+            "attacking_direction_consistent: {}",
+            first_a_right == second_a_right
+        );
+        println!(
+            "attacking_direction: {} attacks {}",
+            label(crate::metrics::coach::TeamId::TeamA),
+            if first_a_right { "right" } else { "left" }
+        );
+    }
+}
+
+fn team_mean_x(
+    frames: &[FrameTracks],
+    mapper: &PitchMapper,
+    assignments: &HashMap<u32, crate::metrics::coach::TeamId>,
+) -> HashMap<crate::metrics::coach::TeamId, f64> {
+    let mut sum: HashMap<crate::metrics::coach::TeamId, (f64, u64)> = HashMap::new();
+    for frame in frames {
+        for track in &frame.tracks {
+            if track.class_name != "Player" {
+                continue;
+            }
+            let Some(&team) = assignments.get(&track.track_id) else {
+                continue;
+            };
+            let point =
+                mapper.bbox_to_pitch(track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2);
+            if !point.x.is_finite() {
+                continue;
+            }
+            let entry = sum.entry(team).or_insert((0.0, 0));
+            entry.0 += point.x;
+            entry.1 += 1;
+        }
+    }
+    sum.into_iter()
+        .filter_map(|(team, (total, count))| (count > 0).then_some((team, total / count as f64)))
+        .collect()
 }
 
 fn print_events_tab(metrics: &crate::metrics::ClipMetrics) {
