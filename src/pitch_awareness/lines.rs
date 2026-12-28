@@ -139,6 +139,7 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
     // treating their ends as the 16.5 m box corners.
     let circle_marks = center_circle_landmarks(image, halfway, top, bottom);
     let preview = preview_homography(&pairs, circle_marks.as_deref());
+    let pairs_before_boxes = pairs.len();
     add_penalty_corners(
         &partial,
         &lines,
@@ -150,6 +151,19 @@ pub(crate) fn detect_line_fit(image: &RgbImage) -> LineFitAttempt {
         preview.as_ref(),
         &mut pairs,
     );
+    // On a wide shot the far corner of the box sits on the far touchline, so
+    // the segment ends are not the 40 m corners. The middle of that front is
+    // still the penalty line at y = 34.
+    if pairs.len() == pairs_before_boxes {
+        add_penalty_mids(
+            &partial,
+            top,
+            bottom,
+            halfway_x,
+            preview.as_ref(),
+            &mut pairs,
+        );
+    }
 
     // A view of the halfway line and centre circle has only two intersections
     // until the circle's known 9.15 m radius supplies the off-axis points.
@@ -1104,6 +1118,64 @@ fn penalty_ends_are_inset(a: Point2D, b: Point2D, top: &FittedLine, bottom: &Fit
     let far_inset = top_end - top.mean_y;
     let near_inset = bottom.mean_y - bottom_end;
     far_inset > gap * 0.03 && near_inset > gap * 0.03
+}
+
+/// Use the middle of a visible box front when its ends are not the corners.
+fn add_penalty_mids(
+    partial: &[&FittedLine],
+    top: &FittedLine,
+    bottom: &FittedLine,
+    halfway_x: f64,
+    preview: Option<&Matrix3<f64>>,
+    pairs: &mut Vec<CalibrationCorrespondence>,
+) {
+    let Some(homography) = preview else {
+        return;
+    };
+    let gap = (bottom.mean_y - top.mean_y).abs().max(1.0);
+    // The penalty arc sits inside the box, closer to the halfway line than
+    // the box front. Keep the outer line on each side.
+    let mut chosen: [Option<&FittedLine>; 2] = [None, None];
+    for line in partial {
+        if !penalty_front_candidate(line, top, bottom) {
+            continue;
+        }
+        let side = if line.mean_x < halfway_x { 0 } else { 1 };
+        let farther = chosen[side]
+            .map(|current| (line.mean_x - halfway_x).abs() > (current.mean_x - halfway_x).abs())
+            .unwrap_or(true);
+        if farther {
+            chosen[side] = Some(*line);
+        }
+    }
+    for line in chosen.into_iter().flatten() {
+        let Some((upper, lower)) = segment_ends(line) else {
+            continue;
+        };
+        let near_gap = bottom.distance(
+            if upper.y >= lower.y { upper.x } else { lower.x },
+            upper.y.max(lower.y),
+        );
+        if near_gap < gap * 0.10 {
+            continue;
+        }
+        let mid = Point2D {
+            x: (upper.x + lower.x) * 0.5,
+            y: (upper.y + lower.y) * 0.5,
+        };
+        let Some(mapped) = apply_homography(homography, mid.x, mid.y) else {
+            continue;
+        };
+        let box_x = if line.mean_x < halfway_x {
+            PENALTY_AREA_DEPTH
+        } else {
+            PITCH_LENGTH - PENALTY_AREA_DEPTH
+        };
+        if (mapped.x - box_x).abs() > 10.0 || (mapped.y - PITCH_WIDTH / 2.0).abs() > 12.0 {
+            continue;
+        }
+        push_pair(pairs, mid, pitch_point(box_x, PITCH_WIDTH / 2.0));
+    }
 }
 
 fn penalty_corner_points(

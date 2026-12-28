@@ -12,9 +12,7 @@
 
 use crate::detection::{BBox, COCO_SPORTS_BALL};
 use crate::metrics::coach::{eligible_outfield_player, TeamId, TrackRole};
-use crate::pitch_mapping::{
-    pitch_distance, project_ball, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
-};
+use crate::pitch_mapping::{pitch_distance, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -336,8 +334,9 @@ fn collect_ball_samples(
                 )
             })
             .collect();
-        let projection = project_ball(
+        let projection = crate::pitch_mapping::project_ball_at(
             mapper,
+            Some(frame.frame_index),
             (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
             &outfield
                 .iter()
@@ -347,7 +346,13 @@ fn collect_ball_samples(
         // The ball's own ground point. An airborne box is not snapped onto a
         // player's feet: that point is only a drawing aid, and it is not where
         // the ball was released or struck.
-        let pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let pos = mapper.bbox_to_pitch_at(
+            frame.frame_index,
+            ball.bbox.x1,
+            ball.bbox.y1,
+            ball.bbox.x2,
+            ball.bbox.y2,
+        );
         if !pos.x.is_finite() || !pos.y.is_finite() {
             continue;
         }
@@ -358,7 +363,8 @@ fn collect_ball_samples(
                 .filter(|player| !ball_sized_box(&player.bbox, &ball.bbox))
                 .filter(|player| ball_at_feet(&ball.bbox, &player.bbox))
                 .filter_map(|player| {
-                    let player_pos = mapper.bbox_to_pitch(
+                    let player_pos = mapper.bbox_to_pitch_at(
+                        frame.frame_index,
                         player.bbox.x1,
                         player.bbox.y1,
                         player.bbox.x2,

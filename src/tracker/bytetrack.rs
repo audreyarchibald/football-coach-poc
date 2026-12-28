@@ -443,29 +443,10 @@ impl ByteTracker {
         info!("Running tracker on {} frames...", frame_detections.len());
 
         let mut frame_tracks = Vec::with_capacity(frame_detections.len());
-        let mut sightings = Vec::new();
 
         for (slot, fd) in frame_detections.iter().enumerate() {
             let frame_colours = colours.get(slot).map(Vec::as_slice).unwrap_or(&[]);
             let tracks = self.update_coloured(&fd.detections, frame_colours);
-            let colour_of: HashMap<u32, Option<Lab>> = self
-                .tracks
-                .iter()
-                .filter(|track| is_person_class(track.class_id))
-                .map(|track| (track.id, track.colour))
-                .collect();
-            for track in &tracks {
-                if is_person_class(track.class_id) && track.time_since_update == 0 {
-                    sightings.push(Sighting {
-                        id: track.track_id,
-                        slot,
-                        bbox: track.bbox,
-                        colour: colour_of.get(&track.track_id).copied().flatten(),
-                        velocity: track.velocity,
-                    });
-                }
-            }
-
             frame_tracks.push(FrameTracks {
                 frame_index: fd.frame_index,
                 timestamp_secs: fd.timestamp_secs,
@@ -474,6 +455,8 @@ impl ByteTracker {
         }
 
         self.interpolate_ball_gaps(&mut frame_tracks);
+        repair_crossed_shirts(&mut frame_tracks, frame_detections, colours);
+        let sightings = sightings_from_tracks(&frame_tracks, frame_detections, colours);
         let id_map = stitch_person_ids(&sightings);
         if !id_map.is_empty() {
             for frame in &mut frame_tracks {
@@ -727,6 +710,294 @@ fn stitch_person_ids(sightings: &[Sighting]) -> HashMap<u32, u32> {
         }
     }
     map
+}
+
+/// After two different shirts cross, put each id back on the shirt it had before.
+///
+/// While the boxes overlap the detector often keeps one mixed crop, and the
+/// surviving id can walk off on the other player. Shirt colour before and after
+/// the cross is what decides the ids. Two players in the same kit are left alone.
+fn repair_crossed_shirts(
+    frame_tracks: &mut [FrameTracks],
+    detections: &[FrameDetections],
+    colours: &[Vec<Option<JerseyColour>>],
+) {
+    if frame_tracks.len() < 8 {
+        return;
+    }
+    let mut colours_at = track_colours(frame_tracks, detections, colours);
+    let mut windows = cross_windows(frame_tracks);
+    windows.sort_by_key(|window| window.end);
+    for window in windows {
+        let Some(before_a) = median_colour(
+            &colours_at,
+            window.a,
+            window.start.saturating_sub(10),
+            window.start,
+        ) else {
+            continue;
+        };
+        let Some(before_b) = median_colour(
+            &colours_at,
+            window.b,
+            window.start.saturating_sub(10),
+            window.start,
+        ) else {
+            continue;
+        };
+        if before_a.dist(before_b) <= COLOUR_MISMATCH {
+            continue;
+        }
+        // Sample shirts after the boxes separate. A long overlap still has
+        // mixed crops, and those frames do not say which id walked off.
+        let after_start = window.end.saturating_add(1);
+        let after_end = (window.end + 18).min(frame_tracks.len());
+        if after_start >= after_end {
+            continue;
+        }
+        let Some(after_a) = clean_median(
+            &colours_at,
+            window.a,
+            after_start,
+            after_end,
+            before_a,
+            before_b,
+        ) else {
+            continue;
+        };
+        let Some(after_b) = clean_median(
+            &colours_at,
+            window.b,
+            after_start,
+            after_end,
+            before_a,
+            before_b,
+        ) else {
+            continue;
+        };
+        let kept = after_a.dist(before_a) + after_b.dist(before_b);
+        let swapped = after_a.dist(before_b) + after_b.dist(before_a);
+        if swapped + 8.0 >= kept {
+            continue;
+        }
+        if after_a.dist(before_b) > COLOUR_MISMATCH || after_b.dist(before_a) > COLOUR_MISMATCH {
+            continue;
+        }
+        swap_ids_after(frame_tracks, window.a, window.b, window.end);
+        colours_at = track_colours(frame_tracks, detections, colours);
+    }
+}
+
+struct CrossWindow {
+    a: u32,
+    b: u32,
+    start: usize,
+    end: usize,
+}
+
+fn cross_windows(frame_tracks: &[FrameTracks]) -> Vec<CrossWindow> {
+    let mut last_box: HashMap<u32, (usize, BBox)> = HashMap::new();
+    let mut open: HashMap<(u32, u32), CrossWindow> = HashMap::new();
+    let mut finished = Vec::new();
+    for (slot, frame) in frame_tracks.iter().enumerate() {
+        let people: Vec<&TrackedObject> = frame
+            .tracks
+            .iter()
+            .filter(|track| is_person_class(track.class_id) && track.time_since_update == 0)
+            .collect();
+        let mut close_now = Vec::new();
+        for (i, left) in people.iter().enumerate() {
+            for right in people.iter().skip(i + 1) {
+                if boxes_are_crossing(&left.bbox, &right.bbox) {
+                    let key = ordered_ids(left.track_id, right.track_id);
+                    close_now.push(key);
+                }
+            }
+        }
+        // One box vanished while the other stayed on the overlap. Keep the
+        // cross open until both shirts are visible and apart again.
+        let present: Vec<u32> = people.iter().map(|track| track.track_id).collect();
+        for (id, (seen_slot, bbox)) in &last_box {
+            if present.contains(id) || slot.saturating_sub(*seen_slot) > 8 {
+                continue;
+            }
+            for other in &people {
+                if boxes_are_crossing(bbox, &other.bbox) {
+                    close_now.push(ordered_ids(*id, other.track_id));
+                }
+            }
+        }
+        for key in &close_now {
+            open.entry(*key).or_insert(CrossWindow {
+                a: key.0,
+                b: key.1,
+                start: slot,
+                end: slot,
+            });
+            if let Some(window) = open.get_mut(key) {
+                window.end = slot;
+            }
+        }
+        let finished_keys: Vec<(u32, u32)> = open
+            .keys()
+            .copied()
+            .filter(|key| !close_now.contains(key))
+            .collect();
+        for key in finished_keys {
+            if let Some(window) = open.remove(&key) {
+                if window.end + 1 < frame_tracks.len() {
+                    finished.push(window);
+                }
+            }
+        }
+        for track in people {
+            last_box.insert(track.track_id, (slot, track.bbox));
+        }
+    }
+    finished.extend(open.into_values());
+    finished
+}
+
+fn ordered_ids(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn boxes_are_crossing(a: &BBox, b: &BBox) -> bool {
+    let (ax, ay) = a.center();
+    let (bx, by) = b.center();
+    let dist = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+    let reach = a.height().abs().max(b.height().abs()).max(8.0) * 0.42;
+    dist <= reach || a.iou(b) > 0.02
+}
+
+fn track_colours(
+    frame_tracks: &[FrameTracks],
+    detections: &[FrameDetections],
+    colours: &[Vec<Option<JerseyColour>>],
+) -> HashMap<u32, Vec<(usize, Lab)>> {
+    let mut out: HashMap<u32, Vec<(usize, Lab)>> = HashMap::new();
+    for (slot, frame) in frame_tracks.iter().enumerate() {
+        let Some(found) = detections.get(slot) else {
+            continue;
+        };
+        let frame_colours = colours.get(slot).map(Vec::as_slice).unwrap_or(&[]);
+        for track in &frame.tracks {
+            if !is_person_class(track.class_id) || track.time_since_update != 0 {
+                continue;
+            }
+            let mut best: Option<(f32, usize)> = None;
+            for (index, det) in found.detections.iter().enumerate() {
+                let iou = track.bbox.iou(&det.bbox);
+                if iou < 0.3 {
+                    continue;
+                }
+                if best.map(|(best_iou, _)| iou > best_iou).unwrap_or(true) {
+                    best = Some((iou, index));
+                }
+            }
+            let Some((_, index)) = best else {
+                continue;
+            };
+            let Some(lab) = frame_colours
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(lab_from_jersey)
+            else {
+                continue;
+            };
+            out.entry(track.track_id).or_default().push((slot, lab));
+        }
+    }
+    out
+}
+
+fn median_colour(
+    colours: &HashMap<u32, Vec<(usize, Lab)>>,
+    id: u32,
+    start: usize,
+    end: usize,
+) -> Option<Lab> {
+    let samples: Vec<Lab> = colours
+        .get(&id)?
+        .iter()
+        .filter(|(slot, _)| *slot >= start && *slot < end)
+        .map(|(_, lab)| *lab)
+        .collect();
+    if samples.len() < 3 {
+        return None;
+    }
+    mean_lab(&samples)
+}
+
+fn clean_median(
+    colours: &HashMap<u32, Vec<(usize, Lab)>>,
+    id: u32,
+    start: usize,
+    end: usize,
+    shirt_a: Lab,
+    shirt_b: Lab,
+) -> Option<Lab> {
+    let samples: Vec<Lab> = colours
+        .get(&id)?
+        .iter()
+        .filter(|(slot, lab)| {
+            *slot >= start
+                && *slot < end
+                && (lab.dist(shirt_a) <= COLOUR_MISMATCH || lab.dist(shirt_b) <= COLOUR_MISMATCH)
+        })
+        .map(|(_, lab)| *lab)
+        .collect();
+    if samples.len() < 3 {
+        return None;
+    }
+    mean_lab(&samples)
+}
+
+fn swap_ids_after(frame_tracks: &mut [FrameTracks], a: u32, b: u32, end: usize) {
+    for frame in frame_tracks.iter_mut().skip(end + 1) {
+        for track in &mut frame.tracks {
+            if track.track_id == a {
+                track.track_id = b;
+            } else if track.track_id == b {
+                track.track_id = a;
+            }
+        }
+    }
+}
+
+fn sightings_from_tracks(
+    frame_tracks: &[FrameTracks],
+    detections: &[FrameDetections],
+    colours: &[Vec<Option<JerseyColour>>],
+) -> Vec<Sighting> {
+    let colours_at = track_colours(frame_tracks, detections, colours);
+    let mut sightings = Vec::new();
+    for (slot, frame) in frame_tracks.iter().enumerate() {
+        for track in &frame.tracks {
+            if !is_person_class(track.class_id) || track.time_since_update != 0 {
+                continue;
+            }
+            let colour = colours_at.get(&track.track_id).and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|(sample_slot, _)| *sample_slot == slot)
+                    .map(|(_, lab)| *lab)
+            });
+            sightings.push(Sighting {
+                id: track.track_id,
+                slot,
+                bbox: track.bbox,
+                colour,
+                velocity: track.velocity,
+            });
+        }
+    }
+    sightings
 }
 
 fn component_range(parent: &[usize], spans: &[Span], root: usize) -> (usize, usize) {
@@ -1188,6 +1459,515 @@ mod tests {
             "the player who started on the right should keep that id after the cross"
         );
         assert_ne!(start_left, start_right);
+    }
+
+    fn white() -> JerseyColour {
+        JerseyColour {
+            r: 0.86,
+            g: 0.84,
+            b: 0.78,
+        }
+    }
+
+    fn mixed_shirt() -> JerseyColour {
+        JerseyColour {
+            r: 0.79,
+            g: 0.46,
+            b: 0.44,
+        }
+    }
+
+    #[test]
+    fn a_merged_box_does_not_swap_shirts_when_the_players_separate() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // White and red overlap. For several frames the detector returns one
+        // box whose crop is a mix of both shirts. When they separate, each
+        // shirt has to keep the id it started with.
+        // Start far enough apart that the second box is not dropped as a duplicate,
+        // then close until the detector returns one mixed box.
+        for index in 0..6 {
+            let shift = index as f32 * 6.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(50.0 + shift, 40.0)),
+                    player(0.9, body(110.0 - shift, 46.0)),
+                ],
+            ));
+            colours.push(vec![Some(white()), Some(red())]);
+        }
+        for index in 6..14 {
+            frames.push(frame(index, vec![player(0.9, body(80.0, 43.0))]));
+            colours.push(vec![Some(mixed_shirt())]);
+        }
+        for index in 14..20 {
+            frames.push(frame(
+                index,
+                vec![player(0.9, body(74.0, 40.0)), player(0.9, body(86.0, 48.0))],
+            ));
+            colours.push(vec![Some(white()), Some(red())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - (x + 20.0)).abs() < 8.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_white = id_at(&result.frame_tracks[0], 50.0);
+        let start_red = id_at(&result.frame_tracks[0], 110.0);
+        let end_white = id_at(&result.frame_tracks[19], 74.0);
+        let end_red = id_at(&result.frame_tracks[19], 86.0);
+        assert_ne!(start_white, 0);
+        assert_ne!(start_red, 0);
+        assert_ne!(start_white, start_red);
+        assert_eq!(
+            start_white, end_white,
+            "the white shirt should keep its id after the merged box, start {start_white} end {end_white}"
+        );
+        assert_eq!(
+            start_red, end_red,
+            "the red shirt should keep its id after the merged box, start {start_red} end {end_red}"
+        );
+    }
+
+    fn green() -> JerseyColour {
+        JerseyColour {
+            r: 0.45,
+            g: 0.78,
+            b: 0.38,
+        }
+    }
+
+    fn dark() -> JerseyColour {
+        JerseyColour {
+            r: 0.18,
+            g: 0.20,
+            b: 0.19,
+        }
+    }
+
+    fn mixed_green_dark() -> JerseyColour {
+        JerseyColour {
+            r: 0.32,
+            g: 0.49,
+            b: 0.29,
+        }
+    }
+
+    #[test]
+    fn a_green_shirt_and_a_dark_shirt_keep_ids_when_the_crops_mix() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // The green player and the dark referee cross. While the boxes overlap,
+        // each crop is a mix of both shirts. After they separate, each id has
+        // to stay on the shirt it started with.
+        for index in 0..6 {
+            let shift = index as f32 * 7.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(40.0 + shift, 40.0)),
+                    player(0.9, body(120.0 - shift, 46.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        for index in 6..10 {
+            frames.push(frame(
+                index,
+                vec![player(0.9, body(78.0, 42.0)), player(0.9, body(86.0, 46.0))],
+            ));
+            colours.push(vec![Some(mixed_green_dark()), Some(mixed_green_dark())]);
+        }
+        for index in 10..16 {
+            let shift = (index - 10) as f32 * 7.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(86.0 + shift, 40.0)),
+                    player(0.9, body(78.0 - shift, 46.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - (x + 20.0)).abs() < 16.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_green = id_at(&result.frame_tracks[0], 40.0);
+        let start_dark = id_at(&result.frame_tracks[0], 120.0);
+        let end_green = id_at(&result.frame_tracks[15], 86.0 + 5.0 * 7.0);
+        let end_dark = id_at(&result.frame_tracks[15], 78.0 - 5.0 * 7.0);
+        assert_ne!(start_green, 0);
+        assert_ne!(start_dark, 0);
+        assert_ne!(start_green, start_dark);
+        assert_eq!(
+            start_green, end_green,
+            "the green shirt should keep its id after the mixed crops, start {start_green} end {end_green}"
+        );
+        assert_eq!(
+            start_dark, end_dark,
+            "the dark shirt should keep its id after the mixed crops, start {start_dark} end {end_dark}"
+        );
+    }
+
+    #[test]
+    fn a_long_overlap_still_returns_each_id_to_its_own_shirt() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // The boxes stay mixed for longer than the old repair window, which
+        // sampled shirts before the players had separated.
+        for index in 0..6 {
+            let shift = index as f32 * 6.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(40.0 + shift, 40.0)),
+                    player(0.9, body(120.0 - shift, 46.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        for index in 6..28 {
+            frames.push(frame(
+                index,
+                vec![player(0.9, body(78.0, 42.0)), player(0.9, body(86.0, 46.0))],
+            ));
+            colours.push(vec![Some(mixed_green_dark()), Some(mixed_green_dark())]);
+        }
+        for index in 28..40 {
+            let shift = (index - 28) as f32 * 6.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(86.0 + shift, 40.0)),
+                    player(0.9, body(78.0 - shift, 46.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_at = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .find(|track| (track.bbox.center().0 - (x + 20.0)).abs() < 16.0)
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_green = id_at(&result.frame_tracks[0], 40.0);
+        let start_dark = id_at(&result.frame_tracks[0], 120.0);
+        let end_green = id_at(&result.frame_tracks[39], 86.0 + 11.0 * 6.0);
+        let end_dark = id_at(&result.frame_tracks[39], 78.0 - 11.0 * 6.0);
+        assert_ne!(start_green, 0);
+        assert_ne!(start_dark, 0);
+        assert_eq!(
+            start_green, end_green,
+            "green should keep its id after a long overlap, start {start_green} end {end_green}"
+        );
+        assert_eq!(
+            start_dark, end_dark,
+            "dark should keep its id after a long overlap, start {start_dark} end {end_dark}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_box_during_a_cross_does_not_hand_the_id_to_the_other_shirt() {
+        let mut tracker = ByteTracker::with_params(18, 3, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        // Green walks left, dark walks right. For four frames the detector
+        // keeps only the dark player, and that crop is a mix of both shirts.
+        for index in 0..6 {
+            let shift = index as f32 * 6.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(120.0 - shift, 40.0)),
+                    player(0.9, body(40.0 + shift, 48.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        for index in 6..10 {
+            frames.push(frame(index, vec![player(0.9, body(78.0, 46.0))]));
+            colours.push(vec![Some(mixed_green_dark())]);
+        }
+        for index in 10..16 {
+            let shift = (index - 10) as f32 * 6.0;
+            frames.push(frame(
+                index,
+                vec![
+                    player(0.9, body(84.0 - shift, 40.0)),
+                    player(0.9, body(90.0 + shift, 48.0)),
+                ],
+            ));
+            colours.push(vec![Some(green()), Some(dark())]);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_near = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .min_by(|a, b| {
+                    (a.bbox.center().0 - x)
+                        .abs()
+                        .total_cmp(&(b.bbox.center().0 - x).abs())
+                })
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_green = id_near(&result.frame_tracks[4], 116.0);
+        let start_dark = id_near(&result.frame_tracks[4], 84.0);
+        let end_green = id_near(&result.frame_tracks[15], 74.0);
+        let end_dark = id_near(&result.frame_tracks[15], 140.0);
+        assert_ne!(start_green, 0);
+        assert_ne!(start_dark, 0);
+        assert_ne!(start_green, start_dark);
+        assert_eq!(
+            start_green, end_green,
+            "green should keep its id after the dropped box, start {start_green} end {end_green}"
+        );
+        assert_eq!(
+            start_dark, end_dark,
+            "dark should keep its id after the dropped box, start {start_dark} end {end_dark}"
+        );
+    }
+
+    #[test]
+    fn the_broadcast_cross_keeps_the_green_shirt_and_the_dark_shirt() {
+        // Boxes and torso colours from 08fd33 frames 388-415, where a green
+        // shirt and a dark referee overlap and the detector drops one box.
+        let green_rgb = JerseyColour {
+            r: 0.58,
+            g: 0.84,
+            b: 0.52,
+        };
+        let dark_rgb = JerseyColour {
+            r: 0.30,
+            g: 0.36,
+            b: 0.29,
+        };
+        let mixed = JerseyColour {
+            r: 0.42,
+            g: 0.55,
+            b: 0.40,
+        };
+        let rows: &[(u64, &[(f32, f32, f32, f32, bool)])] = &[
+            (
+                0,
+                &[
+                    (710.6, 189.9, 724.4, 228.4, true),
+                    (693.9, 194.8, 708.7, 238.2, false),
+                ],
+            ),
+            (
+                1,
+                &[
+                    (709.6, 189.1, 723.3, 227.7, true),
+                    (694.6, 192.9, 709.0, 236.2, false),
+                ],
+            ),
+            (
+                2,
+                &[
+                    (708.4, 188.3, 722.3, 226.2, true),
+                    (694.8, 192.9, 708.6, 235.2, false),
+                ],
+            ),
+            (
+                3,
+                &[
+                    (708.7, 188.1, 722.0, 225.4, true),
+                    (696.3, 192.7, 709.8, 234.5, false),
+                ],
+            ),
+            (
+                4,
+                &[
+                    (708.8, 187.5, 722.5, 225.4, true),
+                    (697.4, 191.3, 710.8, 234.6, false),
+                ],
+            ),
+            (
+                5,
+                &[
+                    (708.5, 186.6, 722.5, 225.0, true),
+                    (698.0, 191.1, 711.7, 233.8, false),
+                ],
+            ),
+            (
+                6,
+                &[
+                    (708.5, 185.8, 723.0, 226.8, true),
+                    (698.7, 188.6, 712.9, 232.9, false),
+                ],
+            ),
+            (
+                7,
+                &[
+                    (709.0, 184.5, 723.1, 224.9, true),
+                    (699.2, 187.9, 714.6, 232.2, false),
+                ],
+            ),
+            (
+                8,
+                &[
+                    (709.6, 184.5, 722.8, 224.3, true),
+                    (699.2, 189.8, 715.0, 232.4, false),
+                ],
+            ),
+            (
+                9,
+                &[
+                    (708.3, 184.5, 722.4, 226.5, true),
+                    (699.4, 189.4, 715.6, 233.0, false),
+                ],
+            ),
+            (
+                10,
+                &[
+                    (708.9, 185.0, 722.0, 215.2, true),
+                    (699.7, 194.5, 715.5, 233.1, false),
+                ],
+            ),
+            (11, &[(700.1, 189.4, 717.4, 233.2, false)]),
+            (12, &[(700.4, 186.9, 719.8, 233.6, false)]),
+            (13, &[(702.2, 187.8, 718.3, 233.1, false)]),
+            (14, &[(705.5, 188.2, 718.8, 233.2, false)]),
+            (
+                15,
+                &[
+                    (705.5, 188.3, 719.2, 233.8, false),
+                    (706.2, 188.9, 719.2, 234.0, true),
+                ],
+            ),
+            (
+                16,
+                &[
+                    (705.9, 189.2, 720.1, 234.6, true),
+                    (705.2, 188.8, 720.0, 234.6, false),
+                ],
+            ),
+            (17, &[(707.3, 189.9, 721.9, 234.9, true)]),
+            (
+                18,
+                &[
+                    (708.2, 191.4, 725.2, 234.6, false),
+                    (705.4, 188.8, 720.4, 233.6, true),
+                ],
+            ),
+            (
+                19,
+                &[
+                    (709.5, 192.4, 727.6, 234.8, false),
+                    (704.2, 189.3, 716.9, 233.7, true),
+                ],
+            ),
+            (
+                20,
+                &[
+                    (709.5, 192.9, 728.7, 235.2, false),
+                    (703.3, 190.9, 716.2, 232.4, true),
+                ],
+            ),
+            (
+                21,
+                &[
+                    (709.8, 192.2, 730.9, 235.5, false),
+                    (702.1, 191.7, 716.7, 231.4, true),
+                ],
+            ),
+        ];
+        let mut tracker = ByteTracker::with_params(18, 3, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        for (index, boxes) in rows {
+            let mut detections = Vec::new();
+            let mut frame_colours = Vec::new();
+            for &(x1, y1, x2, y2, is_green) in *boxes {
+                detections.push(player(0.9, BBox { x1, y1, x2, y2 }));
+                let colour = if (11..=17).contains(index) {
+                    mixed
+                } else if is_green {
+                    green_rgb
+                } else {
+                    dark_rgb
+                };
+                frame_colours.push(Some(colour));
+            }
+            frames.push(frame(*index, detections));
+            colours.push(frame_colours);
+        }
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let id_near = |frame: &FrameTracks, x: f32| -> u32 {
+            frame
+                .tracks
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.bbox.center().0 - x).abs();
+                    let db = (b.bbox.center().0 - x).abs();
+                    da.total_cmp(&db)
+                })
+                .map(|track| track.track_id)
+                .unwrap_or(0)
+        };
+        let start_green = id_near(&result.frame_tracks[4], 716.0);
+        let start_dark = id_near(&result.frame_tracks[4], 704.0);
+        let end_green = id_near(&result.frame_tracks[21], 709.0);
+        let end_dark = id_near(&result.frame_tracks[21], 720.0);
+        assert_ne!(start_green, start_dark);
+        assert_eq!(
+            start_green, end_green,
+            "green started on the right and finished on the left, ids {start_green} then {end_green}"
+        );
+        assert_eq!(
+            start_dark, end_dark,
+            "dark started on the left and finished on the right, ids {start_dark} then {end_dark}"
+        );
+    }
+
+    #[test]
+    fn a_lost_red_track_does_not_reappear_on_a_white_shirt() {
+        let mut tracker = ByteTracker::with_params(18, 1, 0.25);
+        let mut frames = Vec::new();
+        let mut colours = Vec::new();
+        for index in 0..5 {
+            frames.push(frame(index, vec![player(0.9, body(80.0, 40.0))]));
+            colours.push(vec![Some(red())]);
+        }
+        for index in 5..18 {
+            frames.push(frame(index, vec![]));
+            colours.push(vec![]);
+        }
+        // The red player is gone. A white shirt appears where the coasted box
+        // can still reach. That is a different player.
+        frames.push(frame(18, vec![player(0.9, body(150.0, 44.0))]));
+        colours.push(vec![Some(white())]);
+        let result = tracker.track_all_coloured(&frames, &colours);
+        let start = result.frame_tracks[0].tracks[0].track_id;
+        let later = result.frame_tracks[18]
+            .tracks
+            .iter()
+            .find(|track| track.class_name == "Player" || track.class_name == "player")
+            .map(|track| track.track_id);
+        assert_ne!(
+            later,
+            Some(start),
+            "a white shirt should not inherit the lost red id, start {start} later {later:?}"
+        );
     }
 
     #[test]

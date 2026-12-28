@@ -334,7 +334,13 @@ fn compute_crossing(
         let Some(ball) = ft.tracks.iter().find(|t| t.class_id == COCO_SPORTS_BALL) else {
             continue;
         };
-        let ball_pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let ball_pos = mapper.bbox_to_pitch_at(
+            ft.frame_index,
+            ball.bbox.x1,
+            ball.bbox.y1,
+            ball.bbox.x2,
+            ball.bbox.y2,
+        );
         if !ball_pos.x.is_finite() || !ball_pos.y.is_finite() {
             continue;
         }
@@ -345,7 +351,8 @@ fn compute_crossing(
             if t.class_name != "Player" {
                 continue;
             }
-            let p = mapper.bbox_to_pitch(t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
+            let p =
+                mapper.bbox_to_pitch_at(ft.frame_index, t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
             if !p.x.is_finite() || !p.y.is_finite() {
                 continue;
             }
@@ -417,7 +424,13 @@ fn compute_crossing(
                 let Some(&t_team) = team_assignments.get(&t.track_id) else {
                     continue;
                 };
-                let p = mapper.bbox_to_pitch(t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
+                let p = mapper.bbox_to_pitch_at(
+                    ft.frame_index,
+                    t.bbox.x1,
+                    t.bbox.y1,
+                    t.bbox.x2,
+                    t.bbox.y2,
+                );
                 if !p.x.is_finite() || !p.y.is_finite() {
                     continue;
                 }
@@ -465,7 +478,8 @@ fn infer_attacking_direction(
             let Some(&team) = team_assignments.get(&t.track_id) else {
                 continue;
             };
-            let p = mapper.bbox_to_pitch(t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
+            let p =
+                mapper.bbox_to_pitch_at(ft.frame_index, t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
             if !p.x.is_finite() {
                 continue;
             }
@@ -660,7 +674,13 @@ fn compute_weakest_players(
         let Some(ball) = ft.tracks.iter().find(|t| t.class_id == COCO_SPORTS_BALL) else {
             continue;
         };
-        let ball_pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let ball_pos = mapper.bbox_to_pitch_at(
+            ft.frame_index,
+            ball.bbox.x1,
+            ball.bbox.y1,
+            ball.bbox.x2,
+            ball.bbox.y2,
+        );
         if !ball_pos.x.is_finite() {
             continue;
         }
@@ -672,7 +692,8 @@ fn compute_weakest_players(
             let Some(&team) = team_assignments.get(&t.track_id) else {
                 continue;
             };
-            let p = mapper.bbox_to_pitch(t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
+            let p =
+                mapper.bbox_to_pitch_at(ft.frame_index, t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
             if !p.x.is_finite() {
                 continue;
             }
@@ -706,8 +727,13 @@ fn compute_weakest_players(
                             if tt == carrier_team {
                                 continue;
                             }
-                            let p =
-                                mapper.bbox_to_pitch(t.bbox.x1, t.bbox.y1, t.bbox.x2, t.bbox.y2);
+                            let p = mapper.bbox_to_pitch_at(
+                                ft.frame_index,
+                                t.bbox.x1,
+                                t.bbox.y1,
+                                t.bbox.x2,
+                                t.bbox.y2,
+                            );
                             if !p.x.is_finite() {
                                 continue;
                             }

@@ -779,6 +779,125 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
     best_grass
 }
 
+/// Per-frame line fits. `own_fits` is how many frames measured their own lines.
+/// The rest borrowed the nearest reliable neighbour.
+pub struct FrameCalibrationSet {
+    pub maps: Vec<(u64, HomographyCalibration)>,
+    pub own_fits: usize,
+}
+
+/// Fit each frame on its own lines, then fill a failed frame from the nearest
+/// reliable neighbour. The camera pans, so the opening homography does not
+/// describe a later frame. Grass-only fits stay unused here: mixing those
+/// metres with a line fit would hide that the frame was not measured.
+pub fn frame_calibrations(
+    frames: &[VideoFrame],
+    clip: &HomographyCalibration,
+) -> FrameCalibrationSet {
+    if frames.is_empty()
+        || clip.mode == CalibrationMode::Manual
+        || clip.basis.measurements_are_approximate()
+    {
+        return FrameCalibrationSet {
+            maps: Vec::new(),
+            own_fits: 0,
+        };
+    }
+    let Ok(clip_mapper) = crate::pitch_mapping::PitchMapper::from_calibration(clip.clone()) else {
+        return FrameCalibrationSet {
+            maps: Vec::new(),
+            own_fits: 0,
+        };
+    };
+    let mut own: Vec<Option<HomographyCalibration>> = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let fitted = calibrate_frame(frame).and_then(|auto| {
+            if auto.confidence < MIN_RELIABLE_LINE_CONFIDENCE
+                || auto.calibration.basis.measurements_are_approximate()
+                || auto.calibration.line_correspondences.len() < 4
+            {
+                return None;
+            }
+            let mut calibration = auto.calibration;
+            if orientation_differs(&calibration, &clip_mapper, frame) {
+                mirror_pitch_x(&mut calibration);
+            }
+            if let Some(width) = estimated_pitch_width_m(&frame.image, &calibration) {
+                if !(62.0..74.0).contains(&width) {
+                    return None;
+                }
+            }
+            Some(calibration)
+        });
+        own.push(fitted);
+    }
+    let own_fits = own.iter().filter(|fitted| fitted.is_some()).count();
+    if own_fits == 0 {
+        return FrameCalibrationSet {
+            maps: Vec::new(),
+            own_fits: 0,
+        };
+    }
+    let mut filled = own.clone();
+    for index in 0..frames.len() {
+        if filled[index].is_some() {
+            continue;
+        }
+        let mut chosen = None;
+        for distance in 1..frames.len() {
+            if index >= distance {
+                if let Some(calibration) = &own[index - distance] {
+                    chosen = Some(calibration.clone());
+                    break;
+                }
+            }
+            if index + distance < frames.len() {
+                if let Some(calibration) = &own[index + distance] {
+                    chosen = Some(calibration.clone());
+                    break;
+                }
+            }
+        }
+        filled[index] = chosen;
+    }
+    let maps = frames
+        .iter()
+        .zip(filled)
+        .filter_map(|(frame, calibration)| {
+            calibration.map(|calibration| (frame.index, calibration))
+        })
+        .collect();
+    FrameCalibrationSet { maps, own_fits }
+}
+
+fn orientation_differs(
+    calibration: &HomographyCalibration,
+    clip: &crate::pitch_mapping::PitchMapper,
+    frame: &VideoFrame,
+) -> bool {
+    let Ok(mapper) = crate::pitch_mapping::PitchMapper::from_calibration(calibration.clone())
+    else {
+        return false;
+    };
+    let y = frame.image.height() as f64 * 0.5;
+    let left = frame.image.width() as f64 * 0.3;
+    let right = frame.image.width() as f64 * 0.7;
+    let frame_left_is_small = mapper.image_to_pitch(left, y).x < mapper.image_to_pitch(right, y).x;
+    let clip_left_is_small = clip.image_to_pitch(left, y).x < clip.image_to_pitch(right, y).x;
+    frame_left_is_small != clip_left_is_small
+}
+
+fn mirror_pitch_x(calibration: &mut HomographyCalibration) {
+    for pair in &mut calibration.line_correspondences {
+        pair.pitch.x = PITCH_LENGTH - pair.pitch.x;
+    }
+    if let Some(points) = calibration.explicit_pitch_points.as_mut() {
+        for point in points {
+            point.x = PITCH_LENGTH - point.x;
+        }
+    }
+}
+
 /// Width between the painted touchlines, in metres, under this mapping.
 ///
 /// The homography assigns the lines it used to y = 0 and y = 68. If those
@@ -799,6 +918,36 @@ pub fn estimated_pitch_width_m(
         ) {
             let y_top = mapper.image_to_pitch(x as f64, top).y;
             let y_bottom = mapper.image_to_pitch(x as f64, bottom).y;
+            let width = (y_bottom - y_top).abs();
+            if width.is_finite() && width > 20.0 && width < 120.0 {
+                widths.push(width);
+            }
+        }
+        x += step;
+    }
+    if widths.len() < 3 {
+        return None;
+    }
+    widths.sort_by(|a, b| a.total_cmp(b));
+    Some(widths[widths.len() / 2])
+}
+
+/// Painted width on this frame, using that frame's own mapping when the clip has one.
+pub fn estimated_pitch_width_at(
+    image: &RgbImage,
+    mapper: &crate::pitch_mapping::PitchMapper,
+    frame_index: u64,
+) -> Option<f64> {
+    let mut widths = Vec::new();
+    let step = (image.width() / 24).max(8);
+    let mut x = step;
+    while x + step < image.width() {
+        if let (Some(top), Some(bottom)) = (
+            first_paint_from_top(image, x),
+            first_paint_from_bottom(image, x),
+        ) {
+            let y_top = mapper.image_to_pitch_at(frame_index, x as f64, top).y;
+            let y_bottom = mapper.image_to_pitch_at(frame_index, x as f64, bottom).y;
             let width = (y_bottom - y_top).abs();
             if width.is_finite() && width > 20.0 && width < 120.0 {
                 widths.push(width);
@@ -1600,6 +1749,65 @@ mod tests {
             arc_side.x > PITCH_LENGTH / 2.0,
             "the visible arc should land in the right half, got {:.1}",
             arc_side.x
+        );
+    }
+
+    fn shift_image_x(image: &RgbImage, dx: i32) -> RgbImage {
+        let mut shifted = RgbImage::from_pixel(image.width(), image.height(), Rgb([12, 16, 20]));
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                let src_x = x as i32 - dx;
+                if src_x >= 0 && (src_x as u32) < image.width() {
+                    shifted.put_pixel(x, y, *image.get_pixel(src_x as u32, y));
+                }
+            }
+        }
+        shifted
+    }
+
+    #[test]
+    fn each_frame_keeps_its_own_line_fit_when_the_camera_moves() {
+        let first = synthetic_midfield_frame();
+        let dx = 80;
+        let later = shift_image_x(&first, dx);
+        let frames = vec![
+            frame_from_image(0, first.clone()),
+            frame_from_image(1, later),
+        ];
+        let clip = calibrate_image(&first).expect("opening frame should calibrate");
+        let fitted = frame_calibrations(&frames, &clip.calibration);
+        assert_eq!(
+            fitted.maps.len(),
+            2,
+            "both midfield frames should keep a line fit"
+        );
+        assert_eq!(fitted.own_fits, 2);
+        let mut mapper =
+            crate::pitch_mapping::PitchMapper::from_calibration(clip.calibration).unwrap();
+        mapper.attach_frame_calibrations(fitted.maps);
+        mapper.set_own_frame_fits(fitted.own_fits);
+        assert_eq!(mapper.frame_map_count(), 2);
+        assert_eq!(mapper.own_frame_fits(), 2);
+        let (u, v) = project_midfield(52.5, 34.0);
+        let first_spot = mapper.image_to_pitch_at(0, u, v);
+        let later_spot = mapper.image_to_pitch_at(1, u + dx as f64, v);
+        let stale = mapper.image_to_pitch(u + dx as f64, v);
+        assert!(
+            (first_spot.x - 52.5).abs() < 3.0 && (first_spot.y - 34.0).abs() < 3.0,
+            "opening centre spot mapped to ({:.1}, {:.1})",
+            first_spot.x,
+            first_spot.y
+        );
+        assert!(
+            (later_spot.x - 52.5).abs() < 3.0 && (later_spot.y - 34.0).abs() < 3.0,
+            "shifted centre spot mapped to ({:.1}, {:.1})",
+            later_spot.x,
+            later_spot.y
+        );
+        assert!(
+            (stale.x - 52.5).abs() > 4.0,
+            "the opening homography should miss the shifted centre spot, got {:.1}",
+            stale.x
         );
     }
 

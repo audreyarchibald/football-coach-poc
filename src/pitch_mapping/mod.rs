@@ -4,7 +4,7 @@ use anyhow::Result;
 use log::info;
 use nalgebra::{Matrix3, Vector3};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Standard football pitch dimensions in meters (FIFA)
 pub const PITCH_LENGTH: f64 = 105.0;
@@ -403,7 +403,7 @@ impl HomographyCalibration {
                 let confidence = self.confidence.unwrap_or(0.0) * 100.0;
                 let count = self.line_correspondences.len().max(self.completion_count());
                 format!(
-                    "Centre circle and halfway line {confidence:.0}% confidence ({count} landmarks). Penalty areas are off screen, so the scale is the 9.15 m circle. Distances use that fit. Edit a landmark to correct it."
+                    "Centre circle and halfway line {confidence:.0}% confidence ({count} landmarks). The scale is the 9.15 m circle because a penalty area was not used. Each frame is mapped from its own lines, since the camera pans. Positions toward a goal that is off screen are extrapolated. Edit a landmark to correct it."
                 )
             }
             CalibrationBasis::GrassEdges => {
@@ -478,8 +478,22 @@ pub fn project_ball(
     ball: (f32, f32, f32, f32),
     players: &[(f32, f32, f32, f32)],
 ) -> BallProjection {
+    project_ball_at(mapper, None, ball, players)
+}
+
+/// Same as [`project_ball`], using the pitch fit for `frame_index` when one exists.
+pub fn project_ball_at(
+    mapper: &PitchMapper,
+    frame_index: Option<u64>,
+    ball: (f32, f32, f32, f32),
+    players: &[(f32, f32, f32, f32)],
+) -> BallProjection {
+    let map_box = |x1: f32, y1: f32, x2: f32, y2: f32| match frame_index {
+        Some(index) => mapper.bbox_to_pitch_at(index, x1, y1, x2, y2),
+        None => mapper.bbox_to_pitch(x1, y1, x2, y2),
+    };
     let (x1, y1, x2, y2) = ball;
-    let ground = mapper.bbox_to_pitch(x1, y1, x2, y2);
+    let ground = map_box(x1, y1, x2, y2);
     let ball_cx = (x1 + x2) * 0.5;
     let mut nearest_feet: Option<(f32, Point2D)> = None;
     for &(px1, py1, px2, py2) in players {
@@ -500,7 +514,7 @@ pub fn project_ball(
             .map(|(best_dx, _)| dx < *best_dx)
             .unwrap_or(true)
         {
-            nearest_feet = Some((dx, mapper.bbox_to_pitch(px1, py1, px2, py2)));
+            nearest_feet = Some((dx, map_box(px1, py1, px2, py2)));
         }
     }
 
@@ -525,6 +539,10 @@ pub struct PitchMapper {
     /// Inverse homography (pitch -> image)
     inverse: Matrix3<f64>,
     pub calibration: HomographyCalibration,
+    /// Per-frame fits. A panning camera moves the lines, so one homography
+    /// from the opening frame does not map the rest of the clip.
+    frames: HashMap<u64, (Matrix3<f64>, Matrix3<f64>)>,
+    own_frame_fits: usize,
 }
 
 impl PitchMapper {
@@ -533,6 +551,13 @@ impl PitchMapper {
     /// An automatic line fit uses every detected keypoint. Manual mode, and the
     /// grass-edge fallback, use the four stored points.
     pub fn from_calibration(calibration: HomographyCalibration) -> Result<Self> {
+        Self::from_calibration_logged(calibration, true)
+    }
+
+    fn from_calibration_logged(
+        calibration: HomographyCalibration,
+        log_success: bool,
+    ) -> Result<Self> {
         let h = if calibration.mode == CalibrationMode::Automatic
             && calibration.line_correspondences.len() >= 4
         {
@@ -555,33 +580,66 @@ impl PitchMapper {
             .try_inverse()
             .ok_or_else(|| anyhow::anyhow!("Homography matrix is singular"))?;
 
-        info!("Homography computed successfully ({})", calibration.mode);
+        if log_success {
+            info!("Homography computed successfully ({})", calibration.mode);
+        }
 
         Ok(Self {
             homography: h,
             inverse: inv,
             calibration,
+            frames: HashMap::new(),
+            own_frame_fits: 0,
         })
+    }
+
+    /// Use a separate line fit for each frame. Manual landmarks stay on one fit.
+    pub fn attach_frame_calibrations(&mut self, calibrations: Vec<(u64, HomographyCalibration)>) {
+        for (index, calibration) in calibrations {
+            let Ok(mapper) = Self::from_calibration_logged(calibration, false) else {
+                continue;
+            };
+            self.frames
+                .insert(index, (mapper.homography, mapper.inverse));
+        }
+    }
+
+    pub fn frame_map_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn set_own_frame_fits(&mut self, own_frame_fits: usize) {
+        self.own_frame_fits = own_frame_fits;
+    }
+
+    pub fn own_frame_fits(&self) -> usize {
+        self.own_frame_fits
+    }
+
+    fn frame_homography(&self, frame_index: u64) -> (&Matrix3<f64>, &Matrix3<f64>) {
+        self.frames
+            .get(&frame_index)
+            .map(|(homography, inverse)| (homography, inverse))
+            .unwrap_or((&self.homography, &self.inverse))
     }
 
     /// Map a pixel coordinate to pitch coordinate (meters)
     pub fn image_to_pitch(&self, px: f64, py: f64) -> Point2D {
-        let p = Vector3::new(px, py, 1.0);
-        let result = self.homography * p;
-        Point2D {
-            x: result[0] / result[2],
-            y: result[1] / result[2],
-        }
+        apply_h(&self.homography, px, py)
+    }
+
+    /// Map a pixel with the fit for this frame, or the clip fit if that frame has none.
+    pub fn image_to_pitch_at(&self, frame_index: u64, px: f64, py: f64) -> Point2D {
+        apply_h(self.frame_homography(frame_index).0, px, py)
     }
 
     /// Map a pitch coordinate (meters) to image pixel
     pub fn pitch_to_image(&self, mx: f64, my: f64) -> Point2D {
-        let p = Vector3::new(mx, my, 1.0);
-        let result = self.inverse * p;
-        Point2D {
-            x: result[0] / result[2],
-            y: result[1] / result[2],
-        }
+        apply_h(&self.inverse, mx, my)
+    }
+
+    pub fn pitch_to_image_at(&self, frame_index: u64, mx: f64, my: f64) -> Point2D {
+        apply_h(self.frame_homography(frame_index).1, mx, my)
     }
 
     /// Map bottom-center of a bounding box to pitch coords (feet position)
@@ -589,6 +647,28 @@ impl PitchMapper {
         let foot_x = (x1 + x2) as f64 / 2.0;
         let foot_y = y2 as f64; // bottom of bbox = feet
         self.image_to_pitch(foot_x, foot_y)
+    }
+
+    pub fn bbox_to_pitch_at(
+        &self,
+        frame_index: u64,
+        x1: f32,
+        _y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> Point2D {
+        let foot_x = (x1 + x2) as f64 / 2.0;
+        let foot_y = y2 as f64;
+        self.image_to_pitch_at(frame_index, foot_x, foot_y)
+    }
+}
+
+fn apply_h(homography: &Matrix3<f64>, x: f64, y: f64) -> Point2D {
+    let p = Vector3::new(x, y, 1.0);
+    let result = homography * p;
+    Point2D {
+        x: result[0] / result[2],
+        y: result[1] / result[2],
     }
 }
 

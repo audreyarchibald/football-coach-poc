@@ -2,7 +2,7 @@
 
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::coach::{eligible_outfield_player, TrackRole};
-use crate::pitch_mapping::{pitch_distance, project_ball, PitchMapper};
+use crate::pitch_mapping::{pitch_distance, PitchMapper};
 use crate::tracker::TrackingResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -46,8 +46,9 @@ pub fn compute_possession(
             })
             .map(|track| (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2))
             .collect();
-        let ball_projection = project_ball(
+        let ball_projection = crate::pitch_mapping::project_ball_at(
             mapper,
+            Some(ft.frame_index),
             (ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2),
             &players,
         );
@@ -67,7 +68,8 @@ pub fn compute_possession(
                 eligible_outfield_player(&t.class_name, track_roles.get(&t.track_id).copied())
             })
             .filter_map(|player| {
-                let player_pitch = mapper.bbox_to_pitch(
+                let player_pitch = mapper.bbox_to_pitch_at(
+                    ft.frame_index,
                     player.bbox.x1,
                     player.bbox.y1,
                     player.bbox.x2,

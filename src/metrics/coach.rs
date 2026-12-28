@@ -660,7 +660,13 @@ fn compute_possession_contexts(
             continue;
         };
 
-        let ball_pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let ball_pos = mapper.bbox_to_pitch_at(
+            frame_tracks.frame_index,
+            ball.bbox.x1,
+            ball.bbox.y1,
+            ball.bbox.x2,
+            ball.bbox.y2,
+        );
         if !ball_pos.x.is_finite() || !ball_pos.y.is_finite() {
             continue;
         }
