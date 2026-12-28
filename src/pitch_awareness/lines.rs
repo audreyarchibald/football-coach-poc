@@ -2080,10 +2080,6 @@ fn is_faint_paint_ridge(image: &RgbImage, x: i32, y: i32) -> bool {
     has_green_neighbor(image, x, y, 5)
 }
 
-fn signed_line_offset(line: &FittedLine, x: f64, y: f64) -> f64 {
-    x * line.theta.cos() + y * line.theta.sin() - line.rho
-}
-
 fn recover_dim_diagonals(image: &RgbImage, lines: &mut Vec<FittedLine>) {
     let pixels = dim_line_pixels(image);
     if pixels.len() < 24 {
