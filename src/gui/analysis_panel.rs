@@ -12,7 +12,7 @@ use crate::pitch_mapping::{format_measure, qualify_zone};
 use eframe::egui;
 
 fn measurement_banner(metrics: &ClipMetrics, ui: &mut egui::Ui) {
-    if metrics.measurements_are_approximate && !metrics.measurement_note.is_empty() {
+    if !metrics.measurement_note.is_empty() {
         ui.label(
             egui::RichText::new(&metrics.measurement_note)
                 .color(colors::ACCENT)

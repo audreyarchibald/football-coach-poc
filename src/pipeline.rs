@@ -204,9 +204,22 @@ where
         };
 
     on_event(PipelineEvent::ComputingMetrics);
-    let mapper = PitchMapper::from_calibration(effective_calibration.clone()).map_err(|error| {
-        format!("Pitch calibration failed: {error}. Adjust the selected landmarks.")
-    })?;
+    let mut mapper =
+        PitchMapper::from_calibration(effective_calibration.clone()).map_err(|error| {
+            format!("Pitch calibration failed: {error}. Adjust the selected landmarks.")
+        })?;
+    if effective_calibration.mode != CalibrationMode::Manual {
+        let fitted =
+            crate::pitch_awareness::frame_calibrations(&analysis_frames, &effective_calibration);
+        log::info!(
+            "Per-frame pitch maps: {} own fits, {} mapped of {} analysed frames",
+            fitted.own_fits,
+            fitted.maps.len(),
+            analysis_frames.len()
+        );
+        mapper.set_own_frame_fits(fitted.own_fits);
+        mapper.attach_frame_calibrations(fitted.maps);
+    }
     on_event(PipelineEvent::Mapper(mapper.clone()));
 
     let metrics =

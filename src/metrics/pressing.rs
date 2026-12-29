@@ -64,7 +64,13 @@ pub fn compute_pressing(
         let Some(ball) = ft.tracks.iter().find(|t| t.class_id == COCO_SPORTS_BALL) else {
             continue;
         };
-        let ball_pos = mapper.bbox_to_pitch(ball.bbox.x1, ball.bbox.y1, ball.bbox.x2, ball.bbox.y2);
+        let ball_pos = mapper.bbox_to_pitch_at(
+            ft.frame_index,
+            ball.bbox.x1,
+            ball.bbox.y1,
+            ball.bbox.x2,
+            ball.bbox.y2,
+        );
         if !ball_pos.x.is_finite() || !ball_pos.y.is_finite() {
             continue;
         }
@@ -80,7 +86,8 @@ pub fn compute_pressing(
             })
             .filter_map(|track| {
                 let team = team_assignments.get(&track.track_id).copied()?;
-                let pos = mapper.bbox_to_pitch(
+                let pos = mapper.bbox_to_pitch_at(
+                    ft.frame_index,
                     track.bbox.x1,
                     track.bbox.y1,
                     track.bbox.x2,
@@ -119,8 +126,13 @@ pub fn compute_pressing(
             if other_team == carrier_team {
                 continue;
             }
-            let pos =
-                mapper.bbox_to_pitch(track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2);
+            let pos = mapper.bbox_to_pitch_at(
+                ft.frame_index,
+                track.bbox.x1,
+                track.bbox.y1,
+                track.bbox.x2,
+                track.bbox.y2,
+            );
             if !pos.x.is_finite() || !pos.y.is_finite() {
                 continue;
             }

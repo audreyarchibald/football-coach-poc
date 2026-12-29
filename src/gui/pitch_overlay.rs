@@ -3,7 +3,7 @@
 use super::colors;
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::coach::{eligible_outfield_player, team_display_rgb, CoachMetrics, TeamId};
-use crate::pitch_mapping::{project_ball, PITCH_LENGTH, PITCH_WIDTH};
+use crate::pitch_mapping::{PITCH_LENGTH, PITCH_WIDTH};
 use crate::tracker::FrameTracks;
 use eframe::egui;
 
@@ -56,15 +56,17 @@ pub fn draw_pitch_overlay(
             .collect();
         for track in &ft.tracks {
             let (pitch_pos, airborne) = if track.class_id == COCO_SPORTS_BALL {
-                let projection = project_ball(
+                let projection = crate::pitch_mapping::project_ball_at(
                     mapper,
+                    Some(ft.frame_index),
                     (track.bbox.x1, track.bbox.y1, track.bbox.x2, track.bbox.y2),
                     &player_boxes,
                 );
                 (projection.pitch, !projection.on_ground)
             } else {
                 (
-                    mapper.bbox_to_pitch(
+                    mapper.bbox_to_pitch_at(
+                        ft.frame_index,
                         track.bbox.x1,
                         track.bbox.y1,
                         track.bbox.x2,
