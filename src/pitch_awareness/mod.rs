@@ -831,6 +831,16 @@ pub fn frame_calibrations(
         });
         own.push(fitted);
     }
+    reject_fits_that_jump_while_the_picture_holds(frames, clip, &mut own);
+    // Borrowing can still put two different maps on neighbouring frames when
+    // the camera is holding still. Drop the fit that caused that jump and fill
+    // again, a few times, so a held picture keeps one map.
+    for _ in 0..6 {
+        let filled = fill_missing_fits(frames, &own);
+        if !drop_filled_jumps_while_the_picture_holds(frames, &filled, &mut own) {
+            break;
+        }
+    }
     let own_fits = own.iter().filter(|fitted| fitted.is_some()).count();
     if own_fits == 0 {
         return FrameCalibrationSet {
@@ -838,28 +848,12 @@ pub fn frame_calibrations(
             own_fits: 0,
         };
     }
-    let mut filled = own.clone();
-    for index in 0..frames.len() {
-        if filled[index].is_some() {
-            continue;
-        }
-        let mut chosen = None;
-        for distance in 1..frames.len() {
-            if index >= distance {
-                if let Some(calibration) = &own[index - distance] {
-                    chosen = Some(calibration.clone());
-                    break;
-                }
-            }
-            if index + distance < frames.len() {
-                if let Some(calibration) = &own[index + distance] {
-                    chosen = Some(calibration.clone());
-                    break;
-                }
-            }
-        }
-        filled[index] = chosen;
-    }
+    let mut filled = fill_missing_fits(frames, &own);
+    // Dropping a fit can walk the disagreement forward through a held stretch
+    // instead of removing it. After the last fill, neighbouring frames that
+    // still look almost unchanged keep the previous map when the new fit jumps.
+    keep_maps_continuous_while_the_picture_barely_moves(frames, &mut filled);
+    replace_maps_whose_painted_width_left_the_pitch(frames, clip, &mut filled);
     let maps = frames
         .iter()
         .zip(filled)
@@ -868,6 +862,604 @@ pub fn frame_calibrations(
         })
         .collect();
     FrameCalibrationSet { maps, own_fits }
+}
+
+/// A held picture may shift by this many pixels on the grass. A slow broadcast
+/// pan of 2–3 px barely changes the mean pixel difference, so hold is the
+/// shift of the grass, not that average.
+const PICTURE_HOLD_SHIFT_PX: i32 = 1;
+/// Search radius of the grass-shift match. A result at this edge means the
+/// camera may have moved farther than the search can see.
+const PICTURE_SHIFT_SEARCH_PX: i32 = 16;
+/// A mapped probe should not jump this many metres when the picture only
+/// drifted a few pixels. A 2 px pan is real camera motion, and it still
+/// cannot move the centre of the pitch by several metres.
+const HELD_MAP_JUMP_M: f64 = 3.0;
+
+/// A broadcast frame can fit two different sets of lines. When the picture
+/// barely moves, the mapped pitch must not jump. A centre-circle fit that
+/// disagrees with a nearby pitch-line fit is the weaker map. A fit that
+/// disagrees with most nearby frames is dropped so the nearest stable fit
+/// can be borrowed.
+fn reject_fits_that_jump_while_the_picture_holds(
+    frames: &[VideoFrame],
+    clip: &HomographyCalibration,
+    own: &mut [Option<HomographyCalibration>],
+) {
+    if clip.basis == CalibrationBasis::PitchLines {
+        let snapshot = own.to_vec();
+        for index in 0..snapshot.len() {
+            let Some(current) = snapshot[index].as_ref() else {
+                continue;
+            };
+            if current.basis != CalibrationBasis::CenterCircle {
+                continue;
+            }
+            let start = index.saturating_sub(12);
+            let end = (index + 13).min(snapshot.len());
+            let disagrees = (start..end).any(|other| {
+                if other == index {
+                    return false;
+                }
+                let Some(neighbour) = snapshot[other].as_ref() else {
+                    return false;
+                };
+                neighbour.basis == CalibrationBasis::PitchLines
+                    && fits_disagree_while_picture_holds(frames, index, other, current, neighbour)
+            });
+            if disagrees {
+                own[index] = None;
+            }
+        }
+    }
+
+    let snapshot = own.to_vec();
+    for index in 0..snapshot.len() {
+        let Some(current) = snapshot[index].as_ref() else {
+            continue;
+        };
+        let mut agree = 0usize;
+        let mut disagree = 0usize;
+        let start = index.saturating_sub(4);
+        let end = (index + 5).min(snapshot.len());
+        for other in start..end {
+            if other == index {
+                continue;
+            }
+            let Some(neighbour) = snapshot[other].as_ref() else {
+                continue;
+            };
+            if !picture_moved_little(frames, index, other) {
+                continue;
+            }
+            if mapped_probe_jump_m(current, neighbour, &frames[index].image)
+                .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
+            {
+                disagree += 1;
+            } else {
+                agree += 1;
+            }
+        }
+        if disagree >= 2 && disagree > agree {
+            own[index] = None;
+        }
+    }
+    // A run of bad fits can agree with each other and survive the vote. Once a
+    // stable fit is kept, a later fit that jumps while the picture holds is
+    // still the bad one.
+    let mut last: Option<(usize, HomographyCalibration)> = None;
+    for index in 0..own.len() {
+        let Some(current) = own[index].clone() else {
+            continue;
+        };
+        if let Some((previous_index, previous)) = last.as_ref() {
+            if fits_disagree_while_picture_holds(frames, index, *previous_index, &current, previous)
+            {
+                // Pitch lines beat a centre-circle fit. Dropping the later
+                // line fit left the held stretch on the weaker map.
+                if basis_rank(current.basis) > basis_rank(previous.basis) {
+                    own[*previous_index] = None;
+                } else {
+                    own[index] = None;
+                    continue;
+                }
+            }
+        }
+        last = Some((index, current));
+    }
+}
+
+fn fits_disagree_while_picture_holds(
+    frames: &[VideoFrame],
+    current_index: usize,
+    neighbour_index: usize,
+    current: &HomographyCalibration,
+    neighbour: &HomographyCalibration,
+) -> bool {
+    picture_moved_little(frames, current_index, neighbour_index)
+        && frames.get(current_index).is_some_and(|frame| {
+            mapped_probe_jump_m(current, neighbour, &frame.image)
+                .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
+        })
+}
+
+fn picture_holds(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+    picture_shift_between(frames, left, right)
+        .is_some_and(|shift| shift.abs() <= PICTURE_HOLD_SHIFT_PX)
+}
+
+/// True when the grass shifted less than the search radius. A slow pan is not
+/// a held picture, and it still cannot explain a multi-metre map jump.
+fn picture_moved_little(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+    picture_shift_between(frames, left, right)
+        .is_some_and(|shift| shift.abs() < PICTURE_SHIFT_SEARCH_PX)
+}
+
+fn picture_shift_between(frames: &[VideoFrame], left: usize, right: usize) -> Option<i32> {
+    let (Some(a), Some(b)) = (frames.get(left), frames.get(right)) else {
+        return None;
+    };
+    picture_shift_px(&a.image, &b.image)
+}
+
+fn basis_rank(basis: CalibrationBasis) -> u8 {
+    match basis {
+        CalibrationBasis::PitchLines | CalibrationBasis::ManualLandmarks => 3,
+        CalibrationBasis::CenterCircle => 2,
+        CalibrationBasis::GrassEdges => 1,
+    }
+}
+
+/// Horizontal shift of the grass, in pixels. Positive means the later picture
+/// moved right. Advertising boards are left out: their LEDs change while the
+/// camera holds still.
+///
+/// Each column is averaged down the grass band, then the later profile is
+/// slid against the earlier one. Sampling every few pixels missed a thin
+/// halfway line, so a 3 px pan looked like a held picture.
+fn picture_shift_px(left: &RgbImage, right: &RgbImage) -> Option<i32> {
+    if left.width() != right.width() || left.height() != right.height() || left.width() < 48 {
+        return None;
+    }
+    let y0 = left.height() * 28 / 100;
+    let y1 = left.height() * 72 / 100;
+    if y1 <= y0 + 4 {
+        return None;
+    }
+    let width = left.width() as usize;
+    let mut left_profile = vec![0f64; width];
+    let mut right_profile = vec![0f64; width];
+    let mut rows = 0u32;
+    let mut y = y0;
+    while y < y1 {
+        for x in 0..left.width() {
+            let a = left.get_pixel(x, y);
+            let b = right.get_pixel(x, y);
+            left_profile[x as usize] +=
+                (u16::from(a[0]) + u16::from(a[1]) + u16::from(a[2])) as f64;
+            right_profile[x as usize] +=
+                (u16::from(b[0]) + u16::from(b[1]) + u16::from(b[2])) as f64;
+        }
+        rows += 1;
+        y += 2;
+    }
+    if rows == 0 {
+        return None;
+    }
+    let scale = 1.0 / (f64::from(rows) * 3.0);
+    for value in left_profile.iter_mut().chain(right_profile.iter_mut()) {
+        *value *= scale;
+    }
+
+    let max_shift = PICTURE_SHIFT_SEARCH_PX;
+    let mut best_shift = 0i32;
+    let mut best_score = f64::INFINITY;
+    let mut zero_score = f64::INFINITY;
+    for shift in -max_shift..=max_shift {
+        let mut sum = 0f64;
+        let mut count = 0u32;
+        let start = max_shift;
+        let end = left.width() as i32 - max_shift;
+        for x in start..end {
+            let other = (x + shift) as usize;
+            sum += (left_profile[x as usize] - right_profile[other]).abs();
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let score = sum / f64::from(count);
+        if shift == 0 {
+            zero_score = score;
+        }
+        if score < best_score {
+            best_score = score;
+            best_shift = shift;
+        }
+    }
+    // A match at the edge of the search, or a match that never lined up, means
+    // the camera moved farther than this comparison can measure. Calling that
+    // a small drift froze an 80 px pan onto the opening map.
+    if best_shift.abs() == max_shift || best_score > 1.6 {
+        return None;
+    }
+    // Flat grass matches at many shifts. Only call it a pan when a sideways
+    // shift fits clearly better than leaving the picture where it is.
+    if zero_score <= best_score + 0.35 {
+        Some(0)
+    } else {
+        Some(best_shift)
+    }
+}
+
+fn picture_change(left: &RgbImage, right: &RgbImage) -> Option<f64> {
+    if left.width() != right.width() || left.height() != right.height() || left.width() == 0 {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut y = 0;
+    while y < left.height() {
+        let mut x = 0;
+        while x < left.width() {
+            let a = left.get_pixel(x, y);
+            let b = right.get_pixel(x, y);
+            sum += a[0].abs_diff(b[0]) as u64
+                + a[1].abs_diff(b[1]) as u64
+                + a[2].abs_diff(b[2]) as u64;
+            count += 3;
+            x += 8;
+        }
+        y += 8;
+    }
+    (count > 0).then_some(sum as f64 / count as f64)
+}
+
+/// How far the same picture points move when two fits are applied.
+///
+/// Landmark pixels can stay put while the rest of the frame maps several
+/// metres away, so the check uses points spread across the picture.
+fn mapped_probe_jump_m(
+    current: &HomographyCalibration,
+    neighbour: &HomographyCalibration,
+    image: &RgbImage,
+) -> Option<f64> {
+    let current_mapper =
+        crate::pitch_mapping::PitchMapper::from_calibration_logged(current.clone(), false).ok()?;
+    let neighbour_mapper =
+        crate::pitch_mapping::PitchMapper::from_calibration_logged(neighbour.clone(), false)
+            .ok()?;
+    let width = image.width() as f64;
+    let height = image.height() as f64;
+    let probes = [
+        (width * 0.50, height * 0.55),
+        (width * 0.30, height * 0.45),
+        (width * 0.70, height * 0.45),
+        (width * 0.35, height * 0.70),
+        (width * 0.65, height * 0.70),
+    ];
+    let mut jumps = Vec::new();
+    for (x, y) in probes {
+        let here = current_mapper.image_to_pitch(x, y);
+        let there = neighbour_mapper.image_to_pitch(x, y);
+        if here.x.is_finite() && there.x.is_finite() {
+            let dx = here.x - there.x;
+            let dy = here.y - there.y;
+            jumps.push((dx * dx + dy * dy).sqrt());
+        }
+    }
+    if jumps.len() < 3 {
+        return None;
+    }
+    jumps.into_iter().max_by(|a, b| a.total_cmp(b))
+}
+
+/// A 3 px step is still too small to explain a multi-metre map jump. A 4 px
+/// step is the slow pan that must be allowed to take a new fit.
+const SMALL_PICTURE_STEP_PX: i32 = 3;
+
+/// A held picture, or a 2–3 px step, cannot move the pitch by several metres.
+/// Keep the previous map in those cases when its painted width is still
+/// plausible. A slow pan can take a same-basis refit once the camera has left
+/// the frame that owns the current map. Reusing a map must not move that owner
+/// onto the latest frame, or a pan that looks held never leaves it.
+fn keep_maps_continuous_while_the_picture_barely_moves(
+    frames: &[VideoFrame],
+    filled: &mut [Option<HomographyCalibration>],
+) {
+    let mut anchor: Option<usize> = None;
+    for index in 0..frames.len() {
+        let Some(current) = filled[index].clone() else {
+            continue;
+        };
+        let Some(anchor_index) = anchor else {
+            anchor = Some(index);
+            continue;
+        };
+        let Some(previous) = filled[index - 1].clone() else {
+            anchor = Some(index);
+            continue;
+        };
+        let jump = mapped_probe_jump_m(&current, &previous, &frames[index].image);
+        let same_map = jump.is_some_and(|jump| jump <= HELD_MAP_JUMP_M);
+        if same_map {
+            // Reusing the same map must not move the owner onto this frame.
+            // Otherwise a slow pan that looks held never leaves the owner.
+            continue;
+        }
+        if jump.is_some_and(|jump| jump > HELD_MAP_JUMP_M)
+            && kept_map_width_is_plausible(&frames[index].image, &previous)
+        {
+            let held = picture_holds(frames, index - 1, index);
+            let small_step = picture_step_is_small(frames, index - 1, index);
+            let still_near_owner = picture_moved_little(frames, anchor_index, index);
+            let basis_change = current.basis != previous.basis;
+            let isolated = !next_map_agrees(frames, filled, index, &current);
+            // A held picture must not jump. A 2–3 px pan can take a same-basis
+            // refit once the camera has left the owner, but a basis switch on
+            // that small step is the jump that moved 08fd33 by about 6 m.
+            if held || (small_step && (still_near_owner || basis_change || isolated)) {
+                filled[index] = Some(previous);
+                continue;
+            }
+        }
+        let Some(kept) = filled[anchor_index].clone() else {
+            anchor = Some(index);
+            continue;
+        };
+        if picture_moved_little(frames, anchor_index, index)
+            && mapped_probe_jump_m(&current, &kept, &frames[index].image)
+                .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
+        {
+            filled[index] = Some(kept);
+            continue;
+        }
+        anchor = Some(index);
+    }
+}
+
+fn next_map_agrees(
+    frames: &[VideoFrame],
+    filled: &[Option<HomographyCalibration>],
+    index: usize,
+    current: &HomographyCalibration,
+) -> bool {
+    let Some(next) = filled.get(index + 1).and_then(|slot| slot.as_ref()) else {
+        return false;
+    };
+    let Some(frame) = frames.get(index) else {
+        return false;
+    };
+    mapped_probe_jump_m(current, next, &frame.image).is_some_and(|jump| jump <= HELD_MAP_JUMP_M)
+}
+
+fn picture_step_is_small(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+    picture_shift_between(frames, left, right)
+        .is_some_and(|shift| shift.abs() <= SMALL_PICTURE_STEP_PX)
+}
+
+fn kept_map_width_is_plausible(image: &RgbImage, calibration: &HomographyCalibration) -> bool {
+    estimated_pitch_width_m(image, calibration)
+        .map(|width| (62.0..74.0).contains(&width))
+        .unwrap_or(true)
+}
+
+/// A slow zoom can look like a held picture, so an earlier map stays on a
+/// later frame after the painted touchlines no longer measure near 68 m.
+/// Put that frame's own fit back when the fit still measures the touchlines
+/// and the new map does not jump while the picture holds.
+fn replace_maps_whose_painted_width_left_the_pitch(
+    frames: &[VideoFrame],
+    clip: &HomographyCalibration,
+    filled: &mut [Option<HomographyCalibration>],
+) {
+    let Ok(clip_mapper) = crate::pitch_mapping::PitchMapper::from_calibration(clip.clone()) else {
+        return;
+    };
+    for index in 0..frames.len() {
+        let Some(current) = filled[index].as_ref() else {
+            continue;
+        };
+        let Some(width) = estimated_pitch_width_m(&frames[index].image, current) else {
+            continue;
+        };
+        if (62.0..74.0).contains(&width) {
+            continue;
+        }
+        let candidate = own_fit_with_plausible_width(&frames[index], &clip_mapper)
+            .or_else(|| nearest_map_with_plausible_width(frames, filled, index));
+        let Some(candidate) = candidate else {
+            continue;
+        };
+        // 08fd33 frame 232 holds still. The kept map's painted width left 68 m,
+        // and the replacement fit measured near 68 m while moving the pitch by
+        // several metres. A held picture keeps the previous map.
+        if replacement_jumps_while_the_picture_holds(frames, filled, index, &candidate) {
+            continue;
+        }
+        filled[index] = Some(candidate);
+    }
+}
+
+fn replacement_jumps_while_the_picture_holds(
+    frames: &[VideoFrame],
+    filled: &[Option<HomographyCalibration>],
+    index: usize,
+    candidate: &HomographyCalibration,
+) -> bool {
+    if index == 0 {
+        return false;
+    }
+    let Some(previous) = filled[index - 1].as_ref() else {
+        return false;
+    };
+    if !picture_moved_little(frames, index - 1, index) {
+        return false;
+    }
+    mapped_probe_jump_m(candidate, previous, &frames[index].image)
+        .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
+}
+
+fn own_fit_with_plausible_width(
+    frame: &VideoFrame,
+    clip_mapper: &crate::pitch_mapping::PitchMapper,
+) -> Option<HomographyCalibration> {
+    let auto = calibrate_frame(frame)?;
+    if auto.confidence < MIN_RELIABLE_LINE_CONFIDENCE
+        || auto.calibration.basis.measurements_are_approximate()
+        || auto.calibration.line_correspondences.len() < 4
+    {
+        return None;
+    }
+    let mut calibration = auto.calibration;
+    if orientation_differs(&calibration, clip_mapper, frame) {
+        mirror_pitch_x(&mut calibration);
+    }
+    let width = estimated_pitch_width_m(&frame.image, &calibration)?;
+    (62.0..74.0).contains(&width).then_some(calibration)
+}
+
+fn nearest_map_with_plausible_width(
+    frames: &[VideoFrame],
+    filled: &[Option<HomographyCalibration>],
+    index: usize,
+) -> Option<HomographyCalibration> {
+    for distance in 1..filled.len() {
+        for neighbour in [index.checked_sub(distance), index.checked_add(distance)]
+            .into_iter()
+            .flatten()
+        {
+            let Some(calibration) = filled.get(neighbour).and_then(|slot| slot.as_ref()) else {
+                continue;
+            };
+            let Some(width) = estimated_pitch_width_m(&frames[index].image, calibration) else {
+                continue;
+            };
+            if (62.0..74.0).contains(&width) {
+                return Some(calibration.clone());
+            }
+        }
+    }
+    None
+}
+
+fn fill_missing_fits(
+    frames: &[VideoFrame],
+    own: &[Option<HomographyCalibration>],
+) -> Vec<Option<HomographyCalibration>> {
+    let mut filled = own.to_vec();
+    // While the picture holds, keep the previous map. The nearest own fit can
+    // sit on the other side of a bad frame and disagree by several metres.
+    for index in 1..filled.len() {
+        if filled[index].is_none()
+            && filled[index - 1].is_some()
+            && picture_holds(frames, index - 1, index)
+        {
+            filled[index] = filled[index - 1].clone();
+        }
+    }
+    for index in (0..filled.len().saturating_sub(1)).rev() {
+        if filled[index].is_none()
+            && filled[index + 1].is_some()
+            && picture_holds(frames, index, index + 1)
+        {
+            filled[index] = filled[index + 1].clone();
+        }
+    }
+    for index in 0..own.len() {
+        if filled[index].is_some() {
+            continue;
+        }
+        let mut chosen = None;
+        for distance in 1..own.len() {
+            if index >= distance {
+                if let Some(calibration) = &own[index - distance] {
+                    chosen = Some(calibration.clone());
+                    break;
+                }
+            }
+            if index + distance < own.len() {
+                if let Some(calibration) = &own[index + distance] {
+                    chosen = Some(calibration.clone());
+                    break;
+                }
+            }
+        }
+        filled[index] = chosen;
+    }
+    filled
+}
+
+/// After a fill, neighbouring frames can still disagree while the picture holds.
+/// Drop the own fit that produced the later map, unless that later map already
+/// agrees with the next held frame and the earlier map does not.
+fn drop_filled_jumps_while_the_picture_holds(
+    frames: &[VideoFrame],
+    filled: &[Option<HomographyCalibration>],
+    own: &mut [Option<HomographyCalibration>],
+) -> bool {
+    let mut dropped = false;
+    for index in 1..frames.len() {
+        let (Some(previous), Some(current)) = (filled[index - 1].as_ref(), filled[index].as_ref())
+        else {
+            continue;
+        };
+        if !picture_moved_little(frames, index - 1, index) {
+            continue;
+        }
+        let Some(jump) = mapped_probe_jump_m(current, previous, &frames[index].image) else {
+            continue;
+        };
+        if jump <= HELD_MAP_JUMP_M {
+            continue;
+        }
+        let later_is_stable = index + 1 < frames.len()
+            && picture_moved_little(frames, index, index + 1)
+            && filled[index + 1].as_ref().is_some_and(|next| {
+                mapped_probe_jump_m(current, next, &frames[index].image)
+                    .is_some_and(|next_jump| next_jump <= HELD_MAP_JUMP_M)
+            });
+        let previous_rank = basis_rank(previous.basis);
+        let current_rank = basis_rank(current.basis);
+        let drop_at = if current_rank > previous_rank && own[index - 1].is_some() {
+            index - 1
+        } else if later_is_stable && own[index - 1].is_some() && current_rank >= previous_rank {
+            index - 1
+        } else if own[index].is_some() {
+            index
+        } else if own[index - 1].is_some() {
+            index - 1
+        } else {
+            // Both maps were borrowed. Drop the nearer own fit that supplied
+            // the weaker map so the held stretch can keep the stronger one.
+            let prefer_later = current_rank > previous_rank;
+            let mut source = None;
+            for distance in 1..own.len() {
+                let earlier = index
+                    .checked_sub(distance)
+                    .filter(|slot| own[*slot].is_some());
+                let later = (index + distance < own.len() && own[index + distance].is_some())
+                    .then_some(index + distance);
+                source = if prefer_later {
+                    earlier.or(later)
+                } else {
+                    later.or(earlier)
+                };
+                if source.is_some() {
+                    break;
+                }
+            }
+            let Some(source) = source else {
+                continue;
+            };
+            source
+        };
+        if own[drop_at].is_some() {
+            own[drop_at] = None;
+            dropped = true;
+        }
+    }
+    dropped
 }
 
 fn orientation_differs(
@@ -1752,6 +2344,24 @@ mod tests {
         );
     }
 
+    fn zoom_image(image: &RgbImage, factor: f32) -> RgbImage {
+        let width = image.width();
+        let height = image.height();
+        let mut zoomed = RgbImage::from_pixel(width, height, Rgb([12, 16, 20]));
+        let cx = (width as f32 - 1.0) * 0.5;
+        let cy = (height as f32 - 1.0) * 0.5;
+        for y in 0..height {
+            for x in 0..width {
+                let src_x = cx + (x as f32 - cx) / factor;
+                let src_y = cy + (y as f32 - cy) / factor;
+                if src_x >= 0.0 && src_y >= 0.0 && src_x < width as f32 && src_y < height as f32 {
+                    zoomed.put_pixel(x, y, *image.get_pixel(src_x as u32, src_y as u32));
+                }
+            }
+        }
+        zoomed
+    }
+
     fn shift_image_x(image: &RgbImage, dx: i32) -> RgbImage {
         let mut shifted = RgbImage::from_pixel(image.width(), image.height(), Rgb([12, 16, 20]));
         for y in 0..image.height() {
@@ -1808,6 +2418,491 @@ mod tests {
             (stale.x - 52.5).abs() > 4.0,
             "the opening homography should miss the shifted centre spot, got {:.1}",
             stale.x
+        );
+    }
+
+    #[test]
+    fn a_slow_pan_is_not_treated_as_a_held_picture() {
+        // Broadcast grass barely changes under a 3 px pan, so a mean pixel
+        // difference can stay under the old hold cutoff. The halfway line
+        // still moves, and the pitch map has to move with it.
+        let mut first = RgbImage::from_pixel(640, 360, Rgb([36, 128, 48]));
+        for y in 40..320 {
+            for x in 318..322 {
+                first.put_pixel(x, y, Rgb([230, 230, 230]));
+            }
+        }
+        let still = first.clone();
+        let panned = shift_image_x(&first, 3);
+        let frames = vec![
+            frame_from_image(0, first),
+            frame_from_image(1, still),
+            frame_from_image(2, panned),
+        ];
+        assert!(
+            picture_holds(&frames, 0, 1),
+            "an unchanged picture should count as a hold"
+        );
+        let change = picture_change(&frames[1].image, &frames[2].image).unwrap();
+        assert!(
+            change < 14.0,
+            "this pan is the case a pixel-change hold misses, mad {change:.1}"
+        );
+        assert!(
+            !picture_holds(&frames, 1, 2),
+            "a 3 px pan should not count as a hold, mad {change:.1}"
+        );
+        assert!(
+            picture_moved_little(&frames, 1, 2),
+            "a 3 px pan is still too small to explain a multi-metre map jump"
+        );
+    }
+
+    #[test]
+    fn a_width_replacement_does_not_jump_while_the_picture_holds() {
+        // 08fd33 frame 232: the picture holds, the kept map's painted width
+        // leaves 68 m, and the replacement fit jumps the pitch by several
+        // metres. A held picture must keep the previous map.
+        let first = synthetic_broadcast_frame();
+        let clip = calibrate_image(&first).expect("broadcast frame should calibrate");
+        let scaled = scale_image_y(&first, 1.09);
+        let frames = vec![
+            frame_from_image(0, first.clone()),
+            frame_from_image(1, scaled.clone()),
+            frame_from_image(2, scaled.clone()),
+        ];
+        assert!(
+            picture_moved_little(&frames, 0, 1),
+            "a vertical scale should still look like a held picture"
+        );
+        let stale = estimated_pitch_width_m(&scaled, &clip.calibration)
+            .expect("the opening map should still measure a width");
+        assert!(
+            !(62.0..74.0).contains(&stale),
+            "the opening map should miss the scaled touchlines, width {stale:.1}"
+        );
+        let mapper = PitchMapper::from_calibration(clip.calibration.clone()).unwrap();
+        assert!(
+            own_fit_with_plausible_width(&frames[1], &mapper).is_none(),
+            "this scaled frame should not offer its own plausible fit"
+        );
+        let wider = scale_image_y(&first, 1.10);
+        let neighbour = own_fit_with_plausible_width(&frame_from_image(2, wider), &mapper)
+            .expect("the wider frame should still fit");
+        let mut jumping = neighbour;
+        mirror_pitch_x(&mut jumping);
+        let jump_width = estimated_pitch_width_m(&scaled, &jumping)
+            .expect("the mirrored neighbour should still measure a width");
+        assert!(
+            (62.0..74.0).contains(&jump_width),
+            "the mirrored neighbour should look plausible by width alone, width {jump_width:.1}"
+        );
+        let jump =
+            mapped_probe_jump_m(&jumping, &clip.calibration, &scaled).expect("mirrored jump");
+        assert!(
+            jump > HELD_MAP_JUMP_M,
+            "the mirrored neighbour should move the pitch, jumped {jump:.1} m"
+        );
+
+        let mut filled = vec![
+            Some(clip.calibration.clone()),
+            Some(clip.calibration.clone()),
+            Some(jumping),
+        ];
+        replace_maps_whose_painted_width_left_the_pitch(&frames, &clip.calibration, &mut filled);
+        let kept = filled[1].as_ref().expect("scaled frame should keep a map");
+        let kept_jump = mapped_probe_jump_m(kept, &clip.calibration, &scaled).expect("kept jump");
+        assert!(
+            kept_jump <= HELD_MAP_JUMP_M,
+            "a held picture should not take a width replacement that jumps, jumped {kept_jump:.1} m"
+        );
+    }
+
+    fn scale_image_y(image: &RgbImage, factor: f32) -> RgbImage {
+        let width = image.width();
+        let height = image.height();
+        let mut scaled = RgbImage::from_pixel(width, height, Rgb([12, 16, 20]));
+        let cy = (height as f32 - 1.0) * 0.5;
+        for y in 0..height {
+            let src_y = cy + (y as f32 - cy) / factor;
+            if src_y < 0.0 || src_y >= height as f32 {
+                continue;
+            }
+            for x in 0..width {
+                scaled.put_pixel(x, y, *image.get_pixel(x, src_y as u32));
+            }
+        }
+        scaled
+    }
+
+    #[test]
+    fn a_borrowed_map_is_replaced_when_the_zoom_moves_the_painted_width() {
+        // A slow zoom can look like a held picture. The earlier map then stays
+        // on the later frame after the painted touchlines no longer measure
+        // near 68 m. That frame's own fit still does.
+        let first = synthetic_broadcast_frame();
+        let clip = calibrate_image(&first).expect("broadcast frame should calibrate");
+        let zoomed = zoom_image(&first, 1.12);
+        let stale = estimated_pitch_width_m(&zoomed, &clip.calibration)
+            .expect("the opening map should still measure a width on the zoomed frame");
+        assert!(
+            !(62.0..74.0).contains(&stale),
+            "the opening map should miss the zoomed touchlines, width {stale:.1}"
+        );
+        let frames = vec![frame_from_image(0, first), frame_from_image(1, zoomed)];
+        let mut filled = vec![
+            Some(clip.calibration.clone()),
+            Some(clip.calibration.clone()),
+        ];
+        replace_maps_whose_painted_width_left_the_pitch(&frames, &clip.calibration, &mut filled);
+        let kept = filled[1].as_ref().expect("zoomed frame should keep a map");
+        let width = estimated_pitch_width_m(&frames[1].image, kept)
+            .expect("replacement map should measure a width");
+        assert!(
+            (62.0..74.0).contains(&width),
+            "the zoomed frame should take a map that still measures the touchlines, width {width:.1}"
+        );
+    }
+
+    #[test]
+    fn a_zoom_does_not_keep_a_map_whose_painted_width_left_the_pitch() {
+        // 08fd33 frames 60-91: the camera zooms in. A sideways hold check still
+        // calls that a held picture, and the earlier pitch-line map is kept
+        // after its painted width has left 68 m.
+        let first = synthetic_broadcast_frame();
+        let clip = calibrate_image(&first).expect("broadcast frame should calibrate");
+        assert_eq!(clip.calibration.basis, CalibrationBasis::PitchLines);
+        let mut frames = vec![frame_from_image(0, first.clone())];
+        for step in 1..=10 {
+            let factor = 1.0 + step as f32 * 0.025;
+            frames.push(frame_from_image(step as u64, zoom_image(&first, factor)));
+        }
+        let fitted = frame_calibrations(&frames, &clip.calibration);
+        let mut mapper = PitchMapper::from_calibration(clip.calibration).unwrap();
+        mapper.attach_frame_calibrations(fitted.maps);
+        for frame in &frames {
+            let width = estimated_pitch_width_at(&frame.image, &mapper, frame.index)
+                .unwrap_or_else(|| panic!("frame {} should have a painted width", frame.index));
+            assert!(
+                (62.0..74.0).contains(&width),
+                "frame {} painted width {width:.1} m left the pitch",
+                frame.index
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_picture_keeps_the_same_pitch_map() {
+        let image = synthetic_midfield_frame();
+        let frames = vec![
+            frame_from_image(0, image.clone()),
+            frame_from_image(1, image.clone()),
+            frame_from_image(2, image),
+        ];
+        let clip = calibrate_image(&frames[0].image).expect("midfield frame should calibrate");
+        let fitted = frame_calibrations(&frames, &clip.calibration);
+        assert_eq!(fitted.maps.len(), 3);
+        let mut mapper = PitchMapper::from_calibration(clip.calibration).unwrap();
+        mapper.attach_frame_calibrations(fitted.maps);
+        let (u, v) = project_midfield(52.5, 34.0);
+        let first = mapper.image_to_pitch_at(0, u, v);
+        let later = mapper.image_to_pitch_at(2, u, v);
+        let jump = ((first.x - later.x).powi(2) + (first.y - later.y).powi(2)).sqrt();
+        assert!(
+            jump < 1.0,
+            "a still picture should not move the centre spot, jumped {jump:.1} m"
+        );
+    }
+
+    #[test]
+    fn a_slow_drift_keeps_the_pitch_map_when_the_next_fit_jumps() {
+        // The camera can drift a few pixels while each neighbouring frame
+        // still looks almost unchanged. A later fit that mirrors the pitch
+        // must not replace the map just because the drift has passed the
+        // opening frame.
+        let image = synthetic_midfield_frame();
+        let clip = calibrate_image(&image).expect("midfield frame should calibrate");
+        let good = clip.calibration;
+        let mut bad = good.clone();
+        mirror_pitch_x(&mut bad);
+        let jump = mapped_probe_jump_m(&bad, &good, &image).expect("mirrored jump");
+        assert!(
+            jump > HELD_MAP_JUMP_M,
+            "a mirrored fit should move the pitch, jumped {jump:.1} m"
+        );
+
+        let mut frames = vec![frame_from_image(0, image.clone())];
+        for (offset, dx) in [2, 4, 6, 6].into_iter().enumerate() {
+            frames.push(frame_from_image(
+                (offset + 1) as u64,
+                shift_image_x(&image, dx),
+            ));
+        }
+        let drift = picture_shift_between(&frames, 0, 3).expect("drift from the opening frame");
+        assert!(
+            drift.abs() > 4,
+            "the camera should have drifted away from the opening frame, shift {drift}"
+        );
+        assert!(
+            picture_moved_little(&frames, 3, 4),
+            "the last two frames should still look almost unchanged"
+        );
+
+        let mut filled = vec![Some(good.clone()); frames.len()];
+        for slot in filled.iter_mut().skip(1) {
+            *slot = Some(bad.clone());
+        }
+        keep_maps_continuous_while_the_picture_barely_moves(&frames, &mut filled);
+        let kept = filled[4].as_ref().expect("kept map");
+        let kept_jump = mapped_probe_jump_m(kept, &good, &frames[4].image).expect("kept jump");
+        assert!(
+            kept_jump < 1.0,
+            "a slow drift should not let the held picture take the mirrored map, jumped {kept_jump:.1} m"
+        );
+    }
+
+    #[test]
+    fn a_held_neighbour_keeps_the_map_after_the_anchor_has_drifted() {
+        // 08fd33 frames 528-529 and 0bfacc frames 284-285 hold still, but the
+        // owning frame is already more than a search radius away. The next fit
+        // must not jump just because the opening comparison can no longer see
+        // the drift.
+        let image = synthetic_midfield_frame();
+        let clip = calibrate_image(&image).expect("midfield frame should calibrate");
+        let good = clip.calibration;
+        let mut bad = good.clone();
+        mirror_pitch_x(&mut bad);
+
+        let mut frames = vec![frame_from_image(0, image.clone())];
+        for step in 1..=6 {
+            frames.push(frame_from_image(
+                step as u64,
+                shift_image_x(&image, step * 3),
+            ));
+        }
+        // The camera then holds. A 3 px step is a slow pan, and that pan must
+        // still be able to take a new map once the owner has left the search.
+        let held = frames.last().expect("drifted frame").image.clone();
+        frames.push(frame_from_image(frames.len() as u64, held));
+        let last = frames.len() - 1;
+        assert!(
+            !picture_moved_little(&frames, 0, last - 1),
+            "the frame before the hold should have left the opening search"
+        );
+        assert!(
+            !picture_moved_little(&frames, 0, last),
+            "the last frame should have left the opening search"
+        );
+        assert!(
+            picture_holds(&frames, last - 1, last),
+            "the last two frames should still be a held picture"
+        );
+
+        // While the camera is still near the opening frame, a disagreeing fit
+        // is rejected and the opening map stays. After the camera has left,
+        // the pan frames keep that map. The held frame then faces a jump the
+        // opening comparison can no longer measure.
+        let mut filled = vec![Some(good.clone()); frames.len()];
+        for (index, slot) in filled.iter_mut().enumerate().skip(1) {
+            if index < last && picture_moved_little(&frames, 0, index) {
+                *slot = Some(bad.clone());
+            }
+        }
+        filled[last] = Some(bad.clone());
+        keep_maps_continuous_while_the_picture_barely_moves(&frames, &mut filled);
+        let kept = filled[last].as_ref().expect("kept map");
+        let kept_jump = mapped_probe_jump_m(kept, &good, &frames[last].image).expect("kept jump");
+        assert!(
+            kept_jump < 1.0,
+            "a held neighbour should keep the previous map after the anchor drifted, jumped {kept_jump:.1} m"
+        );
+    }
+
+    #[test]
+    fn a_pan_after_a_held_jump_can_take_a_new_pitch_map() {
+        // A rejected jump must not freeze the opening map through a later pan.
+        // Consecutive frames of a slow pan still look almost unchanged, so the
+        // lock has to compare against the frame that owns the kept map.
+        let image = synthetic_midfield_frame();
+        let clip = calibrate_image(&image).expect("midfield frame should calibrate");
+        let good = clip.calibration;
+        let mut bad = good.clone();
+        mirror_pitch_x(&mut bad);
+        let panned = shift_image_x(&image, 80);
+        let later = calibrate_image(&panned).expect("panned midfield should calibrate");
+        let jump = mapped_probe_jump_m(&later.calibration, &good, &panned).expect("pan jump");
+        assert!(
+            jump > HELD_MAP_JUMP_M,
+            "the panned fit should disagree with the opening map, jumped {jump:.1} m"
+        );
+
+        let mut frames = vec![
+            frame_from_image(0, image.clone()),
+            frame_from_image(1, image.clone()),
+        ];
+        let mut filled = vec![Some(good.clone()), Some(bad.clone())];
+        for step in 1..=20 {
+            let dx = step * 4;
+            frames.push(frame_from_image(
+                (step + 1) as u64,
+                shift_image_x(&image, dx),
+            ));
+            // Keep a disagreeing map on the early pan so a consecutive-frame
+            // lock cannot quietly recover, then give the later frames the fit
+            // that belongs to the panned view.
+            if dx < 44 {
+                filled.push(Some(bad.clone()));
+            } else {
+                filled.push(Some(later.calibration.clone()));
+            }
+        }
+
+        let last = frames.len() - 1;
+        assert!(
+            picture_moved_little(&frames, last - 1, last),
+            "each step of this pan should still look almost unchanged"
+        );
+        assert!(
+            !picture_moved_little(&frames, 0, last),
+            "the last frame should have left the opening picture"
+        );
+
+        keep_maps_continuous_while_the_picture_barely_moves(&frames, &mut filled);
+        let kept = filled[last].as_ref().expect("kept map");
+        let kept_jump =
+            mapped_probe_jump_m(kept, &later.calibration, &frames[last].image).expect("kept jump");
+        assert!(
+            kept_jump < 1.0,
+            "a pan after a held jump should take the later fit, jumped {kept_jump:.1} m from it"
+        );
+        let mapper = PitchMapper::from_calibration(kept.clone()).unwrap();
+        let (u, v) = project_midfield(52.5, 34.0);
+        let spot = mapper.image_to_pitch(u + 80.0, v);
+        assert!(
+            (spot.x - 52.5).abs() < 3.0 && (spot.y - 34.0).abs() < 3.0,
+            "a pan after a held jump should map the moved centre spot, got ({:.1}, {:.1})",
+            spot.x,
+            spot.y
+        );
+    }
+
+    #[test]
+    fn a_held_picture_after_a_missed_pan_can_take_the_new_map() {
+        // 0bfacc frames 65-355 look held from one frame to the next, but the
+        // camera has already left the opening view. Keeping the opening map
+        // through that stretch froze the pitch, then jumped when a later pan
+        // was finally detected.
+        let image = synthetic_midfield_frame();
+        let clip = calibrate_image(&image).expect("midfield frame should calibrate");
+        let good = clip.calibration;
+        let panned = shift_image_x(&image, 80);
+        let later = calibrate_image(&panned).expect("panned midfield should calibrate");
+        let jump = mapped_probe_jump_m(&later.calibration, &good, &panned).expect("pan jump");
+        assert!(
+            jump > HELD_MAP_JUMP_M,
+            "the panned fit should disagree with the opening map, jumped {jump:.1} m"
+        );
+
+        let mut frames = vec![frame_from_image(0, image.clone())];
+        let mut filled = vec![Some(good.clone())];
+        for step in 1..=20 {
+            frames.push(frame_from_image(
+                step as u64,
+                shift_image_x(&image, step * 4),
+            ));
+            filled.push(Some(good.clone()));
+        }
+        for extra in 0..3 {
+            frames.push(frame_from_image((21 + extra) as u64, panned.clone()));
+            filled.push(Some(later.calibration.clone()));
+        }
+
+        let last = frames.len() - 1;
+        let hold_start = last - 2;
+        assert!(
+            picture_holds(&frames, hold_start, last),
+            "the last frames should be a held picture"
+        );
+        assert!(
+            !picture_moved_little(&frames, 0, last),
+            "the held picture should have left the opening view"
+        );
+
+        keep_maps_continuous_while_the_picture_barely_moves(&frames, &mut filled);
+        let kept = filled[last].as_ref().expect("kept map");
+        let kept_jump = mapped_probe_jump_m(kept, &good, &frames[last].image).expect("kept jump");
+        assert!(
+            kept_jump < 1.0,
+            "a held picture should not jump to a new map, jumped {kept_jump:.1} m from the kept map"
+        );
+    }
+
+    #[test]
+    fn a_slow_pan_after_the_owner_has_drifted_can_take_a_new_map() {
+        // 0bfacc pans by about 2–3 px a frame. Locking every such step onto the
+        // previous map froze the opening homography through the pan, even after
+        // the camera had left the frame that owned that map.
+        let image = synthetic_midfield_frame();
+        let clip = calibrate_image(&image).expect("midfield frame should calibrate");
+        let good = clip.calibration;
+        let mut bad = good.clone();
+        mirror_pitch_x(&mut bad);
+        let panned = shift_image_x(&image, 90);
+        let later = calibrate_image(&panned).expect("panned midfield should calibrate");
+        let jump = mapped_probe_jump_m(&later.calibration, &good, &panned).expect("pan jump");
+        assert!(
+            jump > HELD_MAP_JUMP_M,
+            "the panned fit should disagree with the opening map, jumped {jump:.1} m"
+        );
+
+        let mut frames = vec![
+            frame_from_image(0, image.clone()),
+            frame_from_image(1, image.clone()),
+        ];
+        let mut filled = vec![Some(good.clone()), Some(bad.clone())];
+        for step in 1..=30 {
+            let dx = step * 3;
+            frames.push(frame_from_image(
+                (step + 1) as u64,
+                shift_image_x(&image, dx),
+            ));
+            if dx < 48 {
+                filled.push(Some(bad.clone()));
+            } else {
+                filled.push(Some(later.calibration.clone()));
+            }
+        }
+
+        let last = frames.len() - 1;
+        assert!(
+            picture_step_is_small(&frames, last - 1, last),
+            "each step of this pan should still be a small grass shift"
+        );
+        assert!(
+            !picture_holds(&frames, last - 1, last),
+            "a 3 px pan should not count as a held picture"
+        );
+        assert!(
+            !picture_moved_little(&frames, 0, last),
+            "the last frame should have left the opening picture"
+        );
+
+        keep_maps_continuous_while_the_picture_barely_moves(&frames, &mut filled);
+        let kept = filled[last].as_ref().expect("kept map");
+        let kept_jump =
+            mapped_probe_jump_m(kept, &later.calibration, &frames[last].image).expect("kept jump");
+        assert!(
+            kept_jump < 1.0,
+            "a slow pan should take the later fit once the owner has drifted, jumped {kept_jump:.1} m from it"
+        );
+        let mapper = PitchMapper::from_calibration(kept.clone()).unwrap();
+        let (u, v) = project_midfield(52.5, 34.0);
+        let spot = mapper.image_to_pitch(u + 90.0, v);
+        assert!(
+            (spot.x - 52.5).abs() < 3.0 && (spot.y - 34.0).abs() < 3.0,
+            "a slow pan should map the moved centre spot, got ({:.1}, {:.1})",
+            spot.x,
+            spot.y
         );
     }
 

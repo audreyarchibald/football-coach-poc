@@ -38,6 +38,8 @@ struct TrackState {
     colour_misses: u32,
     /// Last matched centre, used so a crossing keeps each player's path.
     last_center: (f32, f32),
+    /// Settled box height. A sudden collapse onto a much smaller box is ignored.
+    stable_height: f32,
 }
 
 impl TrackState {
@@ -86,6 +88,14 @@ impl TrackState {
         self.time_since_update = 0;
         self.hits += 1;
         self.last_center = (new_cx, new_cy);
+        let height = det.bbox.height().abs();
+        if self.stable_height <= 1.0 {
+            self.stable_height = height;
+        } else {
+            // Follow a real change of size slowly. A two-frame collapse onto
+            // the ball must not pull this height down with it.
+            self.stable_height = self.stable_height * 0.92 + height * 0.08;
+        }
         if let Some(next) = colour {
             let mismatch = self
                 .colour
@@ -290,6 +300,7 @@ impl ByteTracker {
             colour,
             colour_misses: 0,
             last_center: det.bbox.center(),
+            stable_height: det.bbox.height().abs(),
         });
         self.next_id += 1;
     }
@@ -374,6 +385,9 @@ impl ByteTracker {
             return None;
         }
 
+        if !person_box_fits(track, det) {
+            return None;
+        }
         let dist = center_dist(&track.bbox, &det.bbox);
         let gate = person_gate(track);
         if iou <= self.iou_threshold && dist > gate {
@@ -542,6 +556,21 @@ fn compatible_class(track_class: u32, det_class: u32) -> bool {
     track_class == det_class || (is_person_class(track_class) && is_person_class(det_class))
 }
 
+/// A settled player keeps a box near the height it has been using. On 08fd33
+/// the white player at midfield was matched to a shrinking box and then to the
+/// ball, while the player himself started a new id.
+fn person_box_fits(track: &TrackState, det: &Detection) -> bool {
+    if !is_person_class(track.class_id) || track.hits < 4 {
+        return true;
+    }
+    let stable = track.stable_height.max(track.bbox.height().abs());
+    if stable < 26.0 {
+        return true;
+    }
+    let height = det.bbox.height().abs();
+    height >= stable * 0.62 && height <= stable * 1.85
+}
+
 fn person_gate(track: &TrackState) -> f32 {
     let height = track.bbox.height().abs().max(8.0);
     let speed = (track.velocity.0 * track.velocity.0 + track.velocity.1 * track.velocity.1).sqrt();
@@ -651,6 +680,11 @@ fn stitch_person_ids(sightings: &[Sighting]) -> HashMap<u32, u32> {
             };
             let dist = center_dist(&predicted, &b.start_bbox);
             let height = a.end_bbox.height().abs().max(8.0);
+            let next_height = b.start_bbox.height().abs().max(8.0);
+            let height_ratio = next_height / height;
+            if height >= 26.0 && !(0.62..=1.85).contains(&height_ratio) {
+                continue;
+            }
             let speed = (a.velocity.0 * a.velocity.0 + a.velocity.1 * a.velocity.1).sqrt();
             let (allowed, colour_cost) = match (a.colour, b.colour) {
                 (Some(left_lab), Some(right_lab)) => {
@@ -2113,5 +2147,90 @@ mod tests {
         }
         assert_eq!(ball_in(&result.frame_tracks[0]).time_since_update, 0);
         assert_eq!(ball_in(&result.frame_tracks[13]).time_since_update, 0);
+    }
+
+    #[test]
+    fn a_player_box_that_collapses_onto_the_ball_keeps_the_player() {
+        // 08fd33 frames 530-560: the white player's box shrank, then the same
+        // id sat on the ball while the player continued under a new id.
+        let mut tracker = ByteTracker::with_params(18, 3, 0.25);
+        let mut frames = Vec::new();
+        for index in 0..6 {
+            frames.push(frame(
+                index,
+                vec![player(
+                    0.9,
+                    BBox {
+                        x1: 350.0,
+                        y1: 390.0,
+                        x2: 384.0,
+                        y2: 434.0,
+                    },
+                )],
+            ));
+        }
+        frames.push(frame(
+            6,
+            vec![player(
+                0.9,
+                BBox {
+                    x1: 368.0,
+                    y1: 414.0,
+                    x2: 386.0,
+                    y2: 436.0,
+                },
+            )],
+        ));
+        frames.push(frame(
+            7,
+            vec![player(
+                0.9,
+                BBox {
+                    x1: 352.0,
+                    y1: 392.0,
+                    x2: 386.0,
+                    y2: 437.0,
+                },
+            )],
+        ));
+        for index in 8..14 {
+            frames.push(frame(
+                index,
+                vec![player(
+                    0.9,
+                    BBox {
+                        x1: 490.0,
+                        y1: 520.0,
+                        x2: 502.0,
+                        y2: 535.0,
+                    },
+                )],
+            ));
+        }
+        let result = tracker.track_all(&frames);
+        let start = result.frame_tracks[4]
+            .tracks
+            .iter()
+            .find(|track| track.class_name == "Player")
+            .map(|track| track.track_id)
+            .expect("player id");
+        let recovered = result.frame_tracks[7]
+            .tracks
+            .iter()
+            .find(|track| track.bbox.height() > 30.0)
+            .map(|track| track.track_id)
+            .expect("full player box");
+        assert_eq!(
+            start, recovered,
+            "the full player box should keep id {start}, got {recovered}"
+        );
+        let ball_sized = result.frame_tracks[10]
+            .tracks
+            .iter()
+            .any(|track| track.track_id == start);
+        assert!(
+            !ball_sized,
+            "id {start} should not jump onto the ball-sized box"
+        );
     }
 }

@@ -554,7 +554,7 @@ impl PitchMapper {
         Self::from_calibration_logged(calibration, true)
     }
 
-    fn from_calibration_logged(
+    pub(crate) fn from_calibration_logged(
         calibration: HomographyCalibration,
         log_success: bool,
     ) -> Result<Self> {

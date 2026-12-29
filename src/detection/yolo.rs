@@ -5,7 +5,7 @@ use super::config::{
     DEFAULT_INPUT_SIZE,
 };
 use super::letterbox::{letterbox_image, map_box_from_model, Letterbox};
-use super::{Detection, FrameDetections, COCO_SPORTS_BALL};
+use super::{is_person_class, Detection, FrameDetections, COCO_SPORTS_BALL};
 use crate::video_processor::VideoFrame;
 use anyhow::Result;
 use image::RgbImage;
@@ -129,10 +129,12 @@ impl YoloDetector {
         drop_flat_grass_balls(&mut detections, &frame.image);
         drop_runoff_marks(&mut detections, &frame.image);
         drop_line_streak_balls(&mut detections, &frame.image);
+        drop_people_on_the_boards(&mut detections, &frame.image);
         let kept_ball = detections
             .iter()
             .any(|det| det.class_id == COCO_SPORTS_BALL);
         self.last_ball = keep_one_ball(&mut detections, self.last_ball);
+        drop_person_boxes_on_the_ball(&mut detections);
         if kept_ball {
             self.ball_misses = 0;
         } else {
@@ -336,6 +338,44 @@ fn ball_is_runoff_mark(image: &RgbImage, bbox: &crate::detection::BBox) -> bool 
         return false;
     };
     cy < line as f32
+}
+
+/// Drop a person box that is the ball. The detector sometimes labels the ball
+/// as a player as well, and that short box can become its own player id. A
+/// real player standing on the ball is much taller, so the boxes barely overlap.
+fn drop_person_boxes_on_the_ball(detections: &mut Vec<Detection>) {
+    let Some(ball) = detections
+        .iter()
+        .find(|det| det.class_id == COCO_SPORTS_BALL)
+        .map(|det| det.bbox)
+    else {
+        return;
+    };
+    detections.retain(|det| {
+        if !is_person_class(det.class_id) {
+            return true;
+        }
+        det.bbox.iou(&ball) < 0.45
+    });
+}
+
+/// Drop a person box that sits mostly on the advertising boards. The detector
+/// labels figures printed on those boards, and the box often spills a few
+/// pixels onto the grass. A player on the far touchline has most of the box
+/// below that grass line.
+fn drop_people_on_the_boards(detections: &mut Vec<Detection>, image: &RgbImage) {
+    detections.retain(|det| {
+        if !is_person_class(det.class_id) {
+            return true;
+        }
+        let (cx, _) = det.bbox.center();
+        let Some(grass) = local_board_bottom(image, cx) else {
+            return true;
+        };
+        let height = (det.bbox.y2 - det.bbox.y1).max(1.0);
+        let below = det.bbox.y2 - grass as f32;
+        below >= height * 0.6
+    });
 }
 
 fn pixel_is_grass(pixel: &image::Rgb<u8>) -> bool {
@@ -756,6 +796,74 @@ mod tests {
                 .filter(|det| det.class_name == "Player")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn a_person_box_on_the_ball_is_not_kept_as_a_player() {
+        // 08fd33 frames 579-580: the detector labelled the ball as a player,
+        // and that short box became its own player id.
+        let mut detections = vec![
+            player_at(180.0, 100.0),
+            Detection {
+                bbox: crate::detection::BBox {
+                    x1: 524.0,
+                    y1: 616.0,
+                    x2: 540.0,
+                    y2: 634.0,
+                },
+                confidence: 0.43,
+                class_id: crate::detection::COCO_PERSON,
+                class_name: "Player".to_string(),
+            },
+            ball_at(526.0, 618.0, 0.40),
+        ];
+        drop_person_boxes_on_the_ball(&mut detections);
+        assert_eq!(
+            detections
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1,
+            "the ball-sized player box must be dropped"
+        );
+        assert!(
+            detections
+                .iter()
+                .any(|det| det.class_id == COCO_SPORTS_BALL),
+            "the ball itself must stay"
+        );
+        assert!(
+            detections.iter().any(|det| det.bbox.y2 > 160.0),
+            "a real player standing away from the ball must stay"
+        );
+
+        // A player whose feet cover the ball is a tall box. That overlap is
+        // small, and the player must stay.
+        let mut standing = vec![player_at(520.0, 560.0), ball_at(528.0, 618.0, 0.40)];
+        drop_person_boxes_on_the_ball(&mut standing);
+        assert_eq!(
+            standing
+                .iter()
+                .filter(|det| det.class_name == "Player")
+                .count(),
+            1,
+            "a player standing on the ball must stay"
+        );
+    }
+
+    #[test]
+    fn a_figure_on_the_boards_is_not_kept_as_a_player() {
+        let image = boards_and_touchline();
+        let mut detections = vec![player_at(40.0, 8.0), player_at(180.0, 100.0)];
+        // The board figure's box ends just onto the grass. Most of it is still
+        // on the boards.
+        detections[0].bbox.y2 = 56.0;
+        drop_people_on_the_boards(&mut detections, &image);
+        assert_eq!(detections.len(), 1);
+        assert!(
+            detections[0].bbox.y2 > 100.0,
+            "the player on the grass should stay"
         );
     }
 
