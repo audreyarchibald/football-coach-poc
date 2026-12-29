@@ -1,10 +1,31 @@
 # Football Coach PoC — Tactical Analysis Desktop App
 
 [![CI](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/ci.yml)
+[![Release builds](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/release.yml/badge.svg)](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/release.yml)
 
-A Rust desktop application for football (soccer) tactical analysis. Load a short clip (or a YouTube URL), detect players and the ball, track them, map them onto a 2D pitch, and read coach-facing outputs: possession, passes and shots, heatmaps, pressing, movement, and a plain-text report.
+A Rust desktop application for football (soccer) tactical analysis. Load a clip (or a YouTube URL), detect players and the ball, track them, map them onto a 2D pitch, and read coach-facing outputs: possession, passes and shots, heatmaps, pressing, movement, and a plain-text report.
 
-The app is a proof of concept. The description below matches what the app does now.
+The app is a proof of concept. Detection runs on CPU and is slow, especially with the 1280 football model. Pass detection only reports a pass when the ball is seen at a player's feet. The description below matches what the app does now.
+
+## Screenshots
+
+These pictures are from the running app after analysis of the public test clip `0bfacc_0.mp4`, using the football detector at 1280. They are not mockups. The black bar over the scoreboard is in the source clip.
+
+![Video pane with player, goalkeeper, and referee boxes after analysis](docs/screenshots/video-detections.png)
+
+The video pane after **Run Analysis**. Boxes follow tracked players. Shirt colour labels the two teams. The goalkeeper and referee are drawn separately.
+
+![Top-down pitch view with mapped player positions](docs/screenshots/pitch-view.png)
+
+**Pitch View** maps the same frame onto a top-down 105×68 m pitch.
+
+![Team heatmap of tracked player occupancy](docs/screenshots/heatmap.png)
+
+**Heatmaps** shows where tracked players spent time, as a 21×14 occupancy grid on the pitch.
+
+![Events tab listing a completed pass](docs/screenshots/events.png)
+
+**Events** lists passes and shots. This clip produced one completed pass. A pass is reported only when the ball is seen at a player's feet.
 
 ## Features (PoC)
 
@@ -145,13 +166,65 @@ cargo run --release
 
 CI on GitHub Actions runs `cargo fmt --check`, `cargo check`, and `cargo test` on Ubuntu and macOS. Clippy runs there as well and is allowed to fail.
 
+## Download a build
+
+The **Release builds** workflow compiles a release binary on GitHub-hosted Ubuntu and macOS and packs it with `scripts/package_release.sh`.
+
+On a pull request, or on a push to `main`, open the [Release builds](https://github.com/audreyarchibald/football-coach-poc/actions/workflows/release.yml) run and download the workflow artifacts:
+
+- Ubuntu: `football-coach-poc-linux-<arch>.tar.gz` from `ubuntu-latest` (x86_64 on the current runner)
+- macOS: `football-coach-poc-darwin-<arch>.tar.gz` from `macos-latest` (Apple Silicon on the current runner)
+
+When a tag named `v*` is pushed, the same archives are attached to that GitHub release. A tag is the only trigger that publishes a release.
+
+The workflow does not build Windows. It does not build an Intel Mac binary. Those platforms can still be built from source with the steps above. If a future runner cannot compile one of the two CI platforms, that job fails rather than uploading a substitute archive.
+
+Each archive contains:
+
+- the `football-coach-poc` binary
+- `LICENSE`
+- `models/yolov8n.onnx` (AGPL-3.0)
+- a short `README.txt` with runtime library notes
+
+It does not contain `models/football.onnx`, FFmpeg, or ONNX Runtime as a separate install. Unpack the archive and run `./football-coach-poc` from that directory so the COCO model is found next to the binary. Fetch the football model afterwards if you want Auto to prefer it.
+
+The binary links against FFmpeg shared libraries. It does not bundle FFmpeg.
+
+**Ubuntu runtime** (packages for Ubuntu 24.04, matching current `ubuntu-latest`):
+
+```bash
+sudo apt install -y libavcodec60 libavdevice60 libavfilter9 libavformat60 \
+  libavutil58 libswresample4 libswscale7 libgtk-3-0t64 libxkbcommon0 \
+  libxkbcommon-x11-0
+```
+
+If those names are missing, install the FFmpeg runtime libraries for the Ubuntu release that built the binary. A binary built against FFmpeg 6 will not start against a different soname.
+
+**macOS runtime:**
+
+```bash
+brew install ffmpeg@8
+export DYLD_LIBRARY_PATH="$(brew --prefix ffmpeg@8)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+```
+
+`yt-dlp` is only needed to load a URL.
+
+To pack a local release build:
+
+```bash
+cargo build --release --locked
+bash scripts/package_release.sh
+```
+
+The archive is written under `dist/`.
+
 ## Usage
 
 1. **Load a clip** — **Load Video** accepts mp4, avi, mkv, mov, and webm. Or paste a URL and click **Load URL** ([details](#load-a-url)). The bundled model is already selected when you built from this repo. Loading decodes the whole file into a temporary RGB cache and keeps only a small set of frames in memory. Play, pause, and scrub still work; a jump to a distant frame reads that image back from the cache.
 2. **Check the pitch** — Loading a clip samples a few frames and fits a homography to white pitch lines when that fit is at least 60% confident. A wide view that includes a penalty box or goal line is preferred when the painted touchlines still measure near 68 m. If those are off screen but the halfway line, both touchlines, and the centre circle are visible, the fit uses the circle (9.15 m radius) and the 68 m width, and Settings says so. A centre-circle result also notes that positions toward a goal that is off screen are extrapolated. Below 60%, it keeps the rough grass outline. That outline is not the full pitch: distances, thirds, and speeds are marked approximate in the tabs, the Events list, and the JSON (`measurements_are_approximate`). Before analysis, Settings shows `Pitch awareness: auto-detected from the current clip` when a mapping exists, or `no automatic mapping yet, manual landmarks still available` when it does not. If the guess looks wrong, check **Edit pitch landmarks**, pick four visible landmarks, and click them on the video. The first click switches the mapping to manual and clears the approximate flag. **Re-run auto calibration** restores the automatic fit. **Clear Calibration** drops the points. After a successful run, Settings shows `Pitch mapping: Automatic` or `Pitch mapping: Manual`. Analysis uses the calibration when all four points are set, and otherwise tries the selected range again.
 3. **Optional trim** — **Auto-trim non-play shots** is on by default. The bottom bar shows the suggested segments; drag the edges, or turn segments off. **Mark Start** / **Mark End** limit the range that is considered.
 4. **Run Analysis** — Bottom bar. The button stays disabled until a video and a model are loaded, a pitch calibration or a trim segment exists, and no other background job is running. Settings has a player confidence slider and a lower ball slider. COCO defaults are 0.35 and 0.15. A football model defaults to 0.25 and 0.10.
-5. **Read the tabs** — Right-hand panel, left to right: **Match Plan** (default), **4-View**, **Coach**, **Insights**, **Tracking**, **Heatmaps**, **Pitch View**, **Report**. How to read the main numbers is in [Reading the outputs](#reading-the-outputs).
+5. **Read the tabs** — Right-hand panel, left to right: **Match Plan** (default), **Events**, **4-View**, **Coach**, **Insights**, **Tracking**, **Heatmaps**, **Pitch View**, **Report**. How to read the main numbers is in [Reading the outputs](#reading-the-outputs).
 6. **Library** — **Store Original** copies the source file into the local library. After analysis, **Save Trim To Library** renders the enabled segments to a trimmed `.mp4`. Loading a file also registers that path (it does not copy it). The library lives under the OS local data directory in `football-coach-poc/` (`library.json`, `originals/`, `trimmed/`). Recent items are listed under Settings, with a **Load** button.
 7. **Export JSON** — Shown after analysis completes. Default name `analysis_report.json`. It contains the video path, tracks, metrics, and insight sentences. The same file can be written without the window: `football-coach-poc --analyze --video clip.mp4 --output report.json --profile football`. That command runs the same analysis as the button, including auto-trim, and prints the Events tab text. `--annotate DIR` saves a few frames. `--max-frames N` stops decoding after N frames; the default is the whole clip. See [docs/football-model.md](docs/football-model.md).
 
@@ -228,6 +301,7 @@ football-coach-poc/
     fetch_football_model.py # Download or train the football ONNX file
   docs/
     football-model.md       # Weights, input size, licences
+    screenshots/            # README pictures from the running app
   models/
     yolov8n.onnx            # Ultralytics YOLOv8n weights (AGPL-3.0)
     football.example.json   # Template. football.onnx itself is not committed
@@ -277,10 +351,11 @@ football-coach-poc/
       pitch_overlay.rs
     export/                 # JSON and the text report
       mod.rs
-  .github/workflows/ci.yml
+  .github/workflows/
+    ci.yml
+    release.yml             # Ubuntu and macOS release binaries
+  scripts/package_release.sh
 ```
-
-There is no `assets/` directory.
 
 ## Architecture
 
@@ -326,11 +401,11 @@ Live Watch stops after tracking. It does not run pitch metrics.
 - **Tracking.** Greedy IoU matching, a velocity model, and shirt colour. A settled track drops a detection whose shirt has disagreed for two frames. After two different shirts cross, the ids are put back on the shirts they had before the overlap. Two players in the same kit are separated by overlap, predicted position, and the direction each one was moving. There is no jersey-number or appearance re-identification beyond that, so same-kit players can still swap ids when they cross.
 - **Ball.** The COCO nano model often misses the ball. The football model is trained on broadcast players and the ball and uses a lower ball threshold, but a ball a few pixels wide is still missed, especially when it sits against a player's feet or socks. A straight-line fill covers a gap of a few frames under the same id, and only between two real detections. A velocity prediction is not left in the output after the last detection, so it cannot sit on a player and count as a touch or the start of a pass. Longer gaps still drop possession, pressing, and crosses, which need a ball box. A fixed football graph runs at its export size (1280 for the script’s default, or whatever `--imgsz` you passed). 1280 sees smaller objects and is slower on CPU than the same weights at 800. A box that is only flat grass is not kept as the ball, and neither is a mark on the runoff above the far touchline or a thin line streak. When two ball boxes appear, only one is kept.
 - **What a “touch” and a “press” are.** A touch is proximity under 3 m, with repeats inside 0.45 s collapsed. A ball above a nearby outfield player's hips is treated as airborne: the pitch view puts it at that player's feet, and that frame is not a ground touch. Referees and colour-classified goalkeepers are not carriers. A press is “two or more opponents within 8 m of the carrier”, not a coach’s press trigger.
-- **Passes and shots.** A pass is the next grounded touch after an outfield player releases the ball. The ball has to be at that player's feet: in the lower part of their box, or just under it, not merely the nearest person within 3 m. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth, released the same way. The Events tab lists them. A box about the size of the ball is not a player, so a grass patch on the ball is not a passer. A pass or a shot is not counted across a stretch with no ball detection. The longest hole is the same short dropout already allowed inside one touch, half a second. A straight-line fill between sightings is not a touch. A detector referee or goalkeeper, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
+- **Passes and shots.** A pass is the next grounded touch after an outfield player releases the ball. The ball has to be seen at that player's feet: in the lower part of their box, or just under it, not merely the nearest person within 3 m. If the detector misses the ball at the feet, that pass is not reported. A teammate completes it; an opponent intercepts it. A shot is a fast ball that finishes in the goal mouth, released the same way. The Events tab lists them. A box about the size of the ball is not a player, so a grass patch on the ball is not a passer. A pass or a shot is not counted across a stretch with no ball detection. The longest hole is the same short dropout already allowed inside one touch, half a second. A straight-line fill between sightings is not a touch. A detector referee or goalkeeper, or a goalkeeper or referee chosen from shirt colour, is not a passer or receiver. An airborne ball is not that player taking control. A goalkeeper the detector still labels as a player, and whose shirt is not split out as a goalkeeper, can pass like any other player.
 - **Auto-trim.** With **Auto-trim non-play shots** left on, detection runs on the kept wide-shot spans, not on every decoded frame. Metrics cover those analysed frames.
 - **Live Watch is macOS-only** and does not produce the match metrics. Other platforms still build and run clip analysis.
 - **No audio.**
-- **CPU inference.**
+- **CPU inference.** Detection runs on CPU. The 1280 football model is slower than the same weights at 800, and much slower than the COCO nano model at 640. A 30-second 1080p clip can take several minutes. There is no GPU path in this PoC.
 
 ## Future improvements
 
