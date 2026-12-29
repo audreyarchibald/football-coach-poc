@@ -340,7 +340,7 @@ Beyond that, the PoC still has no audio, no multi-camera view, and no full-clip 
 
 ## License
 
-The Rust application is [MIT](https://opensource.org/license/mit), as set in `Cargo.toml`.
+The Rust application is MIT, as set in `Cargo.toml`. The full text is in [LICENSE](LICENSE).
 
 ### Model license
 
