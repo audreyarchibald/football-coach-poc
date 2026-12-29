@@ -5,7 +5,7 @@ mod lines;
 use crate::pitch_mapping::{
     CalibrationBasis, CalibrationMode, HomographyCalibration, Point2D, PITCH_LENGTH, PITCH_WIDTH,
 };
-use crate::video_processor::VideoFrame;
+use crate::video_processor::{FrameAccess, VideoFrame};
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
 
@@ -232,7 +232,7 @@ pub fn auto_calibration_from_scene(scene: &SceneAwareness) -> HomographyCalibrat
 
 /// Detect contiguous pitch-visible ranges that are worth keeping.
 pub fn detect_relevant_segments(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     sample_every_n: usize,
     min_confidence: f32,
     min_duration_secs: f64,
@@ -253,13 +253,13 @@ pub fn detect_relevant_segments(
     let mut best_confidence = 0.0f32;
 
     for idx in (0..frames.len()).step_by(step) {
-        let scene = infer_scene_awareness(&frames[idx]);
+        let scene = frames.with_frame(idx, infer_scene_awareness);
         let confidence = scene.as_ref().map(tactical_view_score).unwrap_or(0.0);
         if confidence > best_confidence {
             best_confidence = confidence;
             best_scene = scene.clone();
         }
-        samples.push((idx, frames[idx].timestamp_secs, confidence));
+        samples.push((idx, frames.timestamp_secs(idx), confidence));
     }
 
     let mut segments = Vec::new();
@@ -336,25 +336,35 @@ pub fn filter_pitch_frames(
     reference_scene: &SceneAwareness,
     min_confidence: f32,
 ) -> Vec<VideoFrame> {
-    frames
-        .iter()
-        .filter_map(|frame| {
-            let scene = infer_scene_awareness(frame)?;
-            let same_goal_side = matches!(
-                (reference_scene.goal_side_hint, scene.goal_side_hint),
-                (GoalSideHint::Unknown, _)
-                    | (_, GoalSideHint::Unknown)
-                    | (GoalSideHint::Left, GoalSideHint::Left)
-                    | (GoalSideHint::Right, GoalSideHint::Right)
-            );
-            let compatible_shape =
-                (scene.field_mask_ratio - reference_scene.field_mask_ratio).abs() < 0.35;
+    filter_pitch_indices(frames, reference_scene, min_confidence)
+        .into_iter()
+        .map(|index| frames[index].clone())
+        .collect()
+}
 
-            if tactical_view_score(&scene) >= min_confidence && same_goal_side && compatible_shape {
-                Some(frame.clone())
-            } else {
-                None
-            }
+/// Indices of frames that still look like live pitch views.
+pub fn filter_pitch_indices(
+    frames: &(impl FrameAccess + ?Sized),
+    reference_scene: &SceneAwareness,
+    min_confidence: f32,
+) -> Vec<usize> {
+    (0..frames.len())
+        .filter(|&index| {
+            frames.with_frame(index, |frame| {
+                let Some(scene) = infer_scene_awareness(frame) else {
+                    return false;
+                };
+                let same_goal_side = matches!(
+                    (reference_scene.goal_side_hint, scene.goal_side_hint),
+                    (GoalSideHint::Unknown, _)
+                        | (_, GoalSideHint::Unknown)
+                        | (GoalSideHint::Left, GoalSideHint::Left)
+                        | (GoalSideHint::Right, GoalSideHint::Right)
+                );
+                let compatible_shape =
+                    (scene.field_mask_ratio - reference_scene.field_mask_ratio).abs() < 0.35;
+                tactical_view_score(&scene) >= min_confidence && same_goal_side && compatible_shape
+            })
         })
         .collect()
 }
@@ -363,17 +373,18 @@ pub fn build_detection_sampling_plan(
     frames: &[VideoFrame],
     sample_every_n: usize,
 ) -> Vec<VideoFrame> {
-    if frames.is_empty() {
+    detection_sample_indices(frames.len(), sample_every_n)
+        .into_iter()
+        .map(|index| frames[index].clone())
+        .collect()
+}
+
+pub fn detection_sample_indices(frame_count: usize, sample_every_n: usize) -> Vec<usize> {
+    if frame_count == 0 {
         return Vec::new();
     }
-
     let step = sample_every_n.max(1);
-    frames
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| idx % step == 0)
-        .map(|(_, frame)| frame.clone())
-        .collect()
+    (0..frame_count).step_by(step).collect()
 }
 
 pub fn expand_sampled_frame_indices(
@@ -465,7 +476,7 @@ pub fn tactical_view_score(scene: &SceneAwareness) -> f32 {
 }
 
 fn push_segment(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     segments: &mut Vec<RelevantSegment>,
     start_idx: Option<usize>,
     end_idx: usize,
@@ -480,8 +491,8 @@ fn push_segment(
         return;
     }
 
-    let start_secs = frames[start_idx].timestamp_secs;
-    let end_secs = frames[end_idx].timestamp_secs;
+    let start_secs = frames.timestamp_secs(start_idx);
+    let end_secs = frames.timestamp_secs(end_idx);
     if end_secs - start_secs < min_duration_secs {
         return;
     }
@@ -497,7 +508,7 @@ fn push_segment(
 }
 
 fn merge_close_segments(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     segments: &mut Vec<RelevantSegment>,
     max_gap_frames: usize,
 ) {
@@ -514,7 +525,7 @@ fn merge_close_segments(
             let next_len = segment.end_idx - segment.start_idx + 1;
             let total_len = current_len + next_len;
             current.end_idx = segment.end_idx;
-            current.end_secs = frames[current.end_idx].timestamp_secs;
+            current.end_secs = frames.timestamp_secs(current.end_idx);
             current.avg_confidence = (current.avg_confidence * current_len as f32
                 + segment.avg_confidence * next_len as f32)
                 / total_len as f32;
@@ -693,7 +704,7 @@ pub fn calibrate_image(image: &RgbImage) -> Option<AutoPitchCalibration> {
 ///
 /// When no frame clears the confidence bar, the result is the grass-edge
 /// fallback so distances stay available and the coach can correct them.
-pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibration> {
+pub fn auto_calibrate_frames(frames: &(impl FrameAccess + ?Sized)) -> Option<AutoPitchCalibration> {
     if frames.is_empty() {
         return None;
     }
@@ -702,7 +713,7 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
     let mut best_circle: Option<AutoPitchCalibration> = None;
     let mut best_grass: Option<AutoPitchCalibration> = None;
     for index in sample_calibration_frames(frames.len()) {
-        let Some(auto) = calibrate_frame(&frames[index]) else {
+        let Some(auto) = frames.with_frame(index, calibrate_frame) else {
             continue;
         };
         match auto.calibration.basis {
@@ -741,7 +752,10 @@ pub fn auto_calibrate_frames(frames: &[VideoFrame]) -> Option<AutoPitchCalibrati
     // does not cover both corners can stretch the mapped width well past 68 m.
     // Keep that fit only when the painted touchlines still measure near 68 m.
     if let Some((index, lines)) = best_wide {
-        let width_ok = estimated_pitch_width_m(&frames[index].image, &lines.calibration)
+        let width_ok = frames
+            .with_frame(index, |frame| {
+                estimated_pitch_width_m(&frame.image, &lines.calibration)
+            })
             .map(|width| (62.0..74.0).contains(&width))
             .unwrap_or(true);
         if lines.confidence >= MIN_RELIABLE_LINE_CONFIDENCE && width_ok {
@@ -791,7 +805,7 @@ pub struct FrameCalibrationSet {
 /// describe a later frame. Grass-only fits stay unused here: mixing those
 /// metres with a line fit would hide that the frame was not measured.
 pub fn frame_calibrations(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     clip: &HomographyCalibration,
 ) -> FrameCalibrationSet {
     if frames.is_empty()
@@ -810,24 +824,26 @@ pub fn frame_calibrations(
         };
     };
     let mut own: Vec<Option<HomographyCalibration>> = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let fitted = calibrate_frame(frame).and_then(|auto| {
-            if auto.confidence < MIN_RELIABLE_LINE_CONFIDENCE
-                || auto.calibration.basis.measurements_are_approximate()
-                || auto.calibration.line_correspondences.len() < 4
-            {
-                return None;
-            }
-            let mut calibration = auto.calibration;
-            if orientation_differs(&calibration, &clip_mapper, frame) {
-                mirror_pitch_x(&mut calibration);
-            }
-            if let Some(width) = estimated_pitch_width_m(&frame.image, &calibration) {
-                if !(62.0..74.0).contains(&width) {
+    for index in 0..frames.len() {
+        let fitted = frames.with_frame(index, |frame| {
+            calibrate_frame(frame).and_then(|auto| {
+                if auto.confidence < MIN_RELIABLE_LINE_CONFIDENCE
+                    || auto.calibration.basis.measurements_are_approximate()
+                    || auto.calibration.line_correspondences.len() < 4
+                {
                     return None;
                 }
-            }
-            Some(calibration)
+                let mut calibration = auto.calibration;
+                if orientation_differs(&calibration, &clip_mapper, frame) {
+                    mirror_pitch_x(&mut calibration);
+                }
+                if let Some(width) = estimated_pitch_width_m(&frame.image, &calibration) {
+                    if !(62.0..74.0).contains(&width) {
+                        return None;
+                    }
+                }
+                Some(calibration)
+            })
         });
         own.push(fitted);
     }
@@ -854,11 +870,10 @@ pub fn frame_calibrations(
     // still look almost unchanged keep the previous map when the new fit jumps.
     keep_maps_continuous_while_the_picture_barely_moves(frames, &mut filled);
     replace_maps_whose_painted_width_left_the_pitch(frames, clip, &mut filled);
-    let maps = frames
-        .iter()
+    let maps = (0..frames.len())
         .zip(filled)
-        .filter_map(|(frame, calibration)| {
-            calibration.map(|calibration| (frame.index, calibration))
+        .filter_map(|(index, calibration)| {
+            calibration.map(|calibration| (frames.source_index(index), calibration))
         })
         .collect();
     FrameCalibrationSet { maps, own_fits }
@@ -882,7 +897,7 @@ const HELD_MAP_JUMP_M: f64 = 3.0;
 /// disagrees with most nearby frames is dropped so the nearest stable fit
 /// can be borrowed.
 fn reject_fits_that_jump_while_the_picture_holds(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     clip: &HomographyCalibration,
     own: &mut [Option<HomographyCalibration>],
 ) {
@@ -932,7 +947,10 @@ fn reject_fits_that_jump_while_the_picture_holds(
             if !picture_moved_little(frames, index, other) {
                 continue;
             }
-            if mapped_probe_jump_m(current, neighbour, &frames[index].image)
+            if frames
+                .with_frame(index, |frame| {
+                    mapped_probe_jump_m(current, neighbour, &frame.image)
+                })
                 .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
             {
                 disagree += 1;
@@ -970,36 +988,44 @@ fn reject_fits_that_jump_while_the_picture_holds(
 }
 
 fn fits_disagree_while_picture_holds(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     current_index: usize,
     neighbour_index: usize,
     current: &HomographyCalibration,
     neighbour: &HomographyCalibration,
 ) -> bool {
     picture_moved_little(frames, current_index, neighbour_index)
-        && frames.get(current_index).is_some_and(|frame| {
-            mapped_probe_jump_m(current, neighbour, &frame.image)
-                .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
-        })
+        && current_index < frames.len()
+        && frames
+            .with_frame(current_index, |frame| {
+                mapped_probe_jump_m(current, neighbour, &frame.image)
+            })
+            .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
 }
 
-fn picture_holds(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+fn picture_holds(frames: &(impl FrameAccess + ?Sized), left: usize, right: usize) -> bool {
     picture_shift_between(frames, left, right)
         .is_some_and(|shift| shift.abs() <= PICTURE_HOLD_SHIFT_PX)
 }
 
 /// True when the grass shifted less than the search radius. A slow pan is not
 /// a held picture, and it still cannot explain a multi-metre map jump.
-fn picture_moved_little(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+fn picture_moved_little(frames: &(impl FrameAccess + ?Sized), left: usize, right: usize) -> bool {
     picture_shift_between(frames, left, right)
         .is_some_and(|shift| shift.abs() < PICTURE_SHIFT_SEARCH_PX)
 }
 
-fn picture_shift_between(frames: &[VideoFrame], left: usize, right: usize) -> Option<i32> {
-    let (Some(a), Some(b)) = (frames.get(left), frames.get(right)) else {
+fn picture_shift_between(
+    frames: &(impl FrameAccess + ?Sized),
+    left: usize,
+    right: usize,
+) -> Option<i32> {
+    if left >= frames.len() || right >= frames.len() {
         return None;
-    };
-    picture_shift_px(&a.image, &b.image)
+    }
+    frames.with_frame(left, |a| {
+        frames.with_frame(right, |b| picture_shift_px(&a.image, &b.image))
+    })
 }
 
 fn basis_rank(basis: CalibrationBasis) -> u8 {
@@ -1164,7 +1190,7 @@ const SMALL_PICTURE_STEP_PX: i32 = 3;
 /// the frame that owns the current map. Reusing a map must not move that owner
 /// onto the latest frame, or a pan that looks held never leaves it.
 fn keep_maps_continuous_while_the_picture_barely_moves(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     filled: &mut [Option<HomographyCalibration>],
 ) {
     let mut anchor: Option<usize> = None;
@@ -1180,7 +1206,9 @@ fn keep_maps_continuous_while_the_picture_barely_moves(
             anchor = Some(index);
             continue;
         };
-        let jump = mapped_probe_jump_m(&current, &previous, &frames[index].image);
+        let jump = frames.with_frame(index, |frame| {
+            mapped_probe_jump_m(&current, &previous, &frame.image)
+        });
         let same_map = jump.is_some_and(|jump| jump <= HELD_MAP_JUMP_M);
         if same_map {
             // Reusing the same map must not move the owner onto this frame.
@@ -1188,7 +1216,9 @@ fn keep_maps_continuous_while_the_picture_barely_moves(
             continue;
         }
         if jump.is_some_and(|jump| jump > HELD_MAP_JUMP_M)
-            && kept_map_width_is_plausible(&frames[index].image, &previous)
+            && frames.with_frame(index, |frame| {
+                kept_map_width_is_plausible(&frame.image, &previous)
+            })
         {
             let held = picture_holds(frames, index - 1, index);
             let small_step = picture_step_is_small(frames, index - 1, index);
@@ -1208,7 +1238,10 @@ fn keep_maps_continuous_while_the_picture_barely_moves(
             continue;
         };
         if picture_moved_little(frames, anchor_index, index)
-            && mapped_probe_jump_m(&current, &kept, &frames[index].image)
+            && frames
+                .with_frame(index, |frame| {
+                    mapped_probe_jump_m(&current, &kept, &frame.image)
+                })
                 .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
         {
             filled[index] = Some(kept);
@@ -1219,7 +1252,7 @@ fn keep_maps_continuous_while_the_picture_barely_moves(
 }
 
 fn next_map_agrees(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     filled: &[Option<HomographyCalibration>],
     index: usize,
     current: &HomographyCalibration,
@@ -1227,13 +1260,17 @@ fn next_map_agrees(
     let Some(next) = filled.get(index + 1).and_then(|slot| slot.as_ref()) else {
         return false;
     };
-    let Some(frame) = frames.get(index) else {
+    if index >= frames.len() {
         return false;
-    };
-    mapped_probe_jump_m(current, next, &frame.image).is_some_and(|jump| jump <= HELD_MAP_JUMP_M)
+    }
+    frames
+        .with_frame(index, |frame| {
+            mapped_probe_jump_m(current, next, &frame.image)
+        })
+        .is_some_and(|jump| jump <= HELD_MAP_JUMP_M)
 }
 
-fn picture_step_is_small(frames: &[VideoFrame], left: usize, right: usize) -> bool {
+fn picture_step_is_small(frames: &(impl FrameAccess + ?Sized), left: usize, right: usize) -> bool {
     picture_shift_between(frames, left, right)
         .is_some_and(|shift| shift.abs() <= SMALL_PICTURE_STEP_PX)
 }
@@ -1249,7 +1286,7 @@ fn kept_map_width_is_plausible(image: &RgbImage, calibration: &HomographyCalibra
 /// Put that frame's own fit back when the fit still measures the touchlines
 /// and the new map does not jump while the picture holds.
 fn replace_maps_whose_painted_width_left_the_pitch(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     clip: &HomographyCalibration,
     filled: &mut [Option<HomographyCalibration>],
 ) {
@@ -1260,13 +1297,18 @@ fn replace_maps_whose_painted_width_left_the_pitch(
         let Some(current) = filled[index].as_ref() else {
             continue;
         };
-        let Some(width) = estimated_pitch_width_m(&frames[index].image, current) else {
+        let Some(width) = frames.with_frame(index, |frame| {
+            estimated_pitch_width_m(&frame.image, current)
+        }) else {
             continue;
         };
         if (62.0..74.0).contains(&width) {
             continue;
         }
-        let candidate = own_fit_with_plausible_width(&frames[index], &clip_mapper)
+        let candidate = frames
+            .with_frame(index, |frame| {
+                own_fit_with_plausible_width(frame, &clip_mapper)
+            })
             .or_else(|| nearest_map_with_plausible_width(frames, filled, index));
         let Some(candidate) = candidate else {
             continue;
@@ -1282,7 +1324,7 @@ fn replace_maps_whose_painted_width_left_the_pitch(
 }
 
 fn replacement_jumps_while_the_picture_holds(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     filled: &[Option<HomographyCalibration>],
     index: usize,
     candidate: &HomographyCalibration,
@@ -1296,7 +1338,10 @@ fn replacement_jumps_while_the_picture_holds(
     if !picture_moved_little(frames, index - 1, index) {
         return false;
     }
-    mapped_probe_jump_m(candidate, previous, &frames[index].image)
+    frames
+        .with_frame(index, |frame| {
+            mapped_probe_jump_m(candidate, previous, &frame.image)
+        })
         .is_some_and(|jump| jump > HELD_MAP_JUMP_M)
 }
 
@@ -1320,7 +1365,7 @@ fn own_fit_with_plausible_width(
 }
 
 fn nearest_map_with_plausible_width(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     filled: &[Option<HomographyCalibration>],
     index: usize,
 ) -> Option<HomographyCalibration> {
@@ -1332,7 +1377,9 @@ fn nearest_map_with_plausible_width(
             let Some(calibration) = filled.get(neighbour).and_then(|slot| slot.as_ref()) else {
                 continue;
             };
-            let Some(width) = estimated_pitch_width_m(&frames[index].image, calibration) else {
+            let Some(width) = frames.with_frame(index, |frame| {
+                estimated_pitch_width_m(&frame.image, calibration)
+            }) else {
                 continue;
             };
             if (62.0..74.0).contains(&width) {
@@ -1344,7 +1391,7 @@ fn nearest_map_with_plausible_width(
 }
 
 fn fill_missing_fits(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     own: &[Option<HomographyCalibration>],
 ) -> Vec<Option<HomographyCalibration>> {
     let mut filled = own.to_vec();
@@ -1394,7 +1441,7 @@ fn fill_missing_fits(
 /// Drop the own fit that produced the later map, unless that later map already
 /// agrees with the next held frame and the earlier map does not.
 fn drop_filled_jumps_while_the_picture_holds(
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     filled: &[Option<HomographyCalibration>],
     own: &mut [Option<HomographyCalibration>],
 ) -> bool {
@@ -1407,7 +1454,9 @@ fn drop_filled_jumps_while_the_picture_holds(
         if !picture_moved_little(frames, index - 1, index) {
             continue;
         }
-        let Some(jump) = mapped_probe_jump_m(current, previous, &frames[index].image) else {
+        let Some(jump) = frames.with_frame(index, |frame| {
+            mapped_probe_jump_m(current, previous, &frame.image)
+        }) else {
             continue;
         };
         if jump <= HELD_MAP_JUMP_M {
@@ -1416,7 +1465,10 @@ fn drop_filled_jumps_while_the_picture_holds(
         let later_is_stable = index + 1 < frames.len()
             && picture_moved_little(frames, index, index + 1)
             && filled[index + 1].as_ref().is_some_and(|next| {
-                mapped_probe_jump_m(current, next, &frames[index].image)
+                frames
+                    .with_frame(index, |frame| {
+                        mapped_probe_jump_m(current, next, &frame.image)
+                    })
                     .is_some_and(|next_jump| next_jump <= HELD_MAP_JUMP_M)
             });
         let previous_rank = basis_rank(previous.basis);

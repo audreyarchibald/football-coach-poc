@@ -13,7 +13,7 @@ use crate::pitch_mapping::{
     classify_pitch_area, PitchArea, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
 };
 use crate::tracker::TrackingResult;
-use crate::video_processor::VideoFrame;
+use crate::video_processor::FrameAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -66,7 +66,7 @@ pub fn compute_all_metrics(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
     fps: f64,
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
 ) -> ClipMetrics {
     log::info!("Computing metrics...");
 

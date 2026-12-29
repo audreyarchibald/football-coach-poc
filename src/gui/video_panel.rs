@@ -4,6 +4,7 @@ use super::app::CoachApp;
 use super::colors;
 use crate::detection::COCO_SPORTS_BALL;
 use crate::metrics::coach::{team_display_rgb, TeamId};
+use crate::video_processor::FrameAccess;
 use eframe::egui;
 
 pub fn show(app: &mut CoachApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
@@ -90,7 +91,7 @@ pub fn show(app: &mut CoachApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
             app.displayed_frame_count(),
             app.current_frame_idx + 1,
             app.frames.len(),
-            app.frames[app.current_frame_idx].timestamp_secs,
+            app.frames.timestamp_secs(app.current_frame_idx),
         );
         ui.painter().text(
             rect.left_top() + egui::vec2(8.0, 8.0),

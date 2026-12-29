@@ -17,7 +17,7 @@ use crate::pitch_awareness::{
 use crate::pitch_mapping::{HomographyCalibration, PitchMapper, PitchReferencePoint};
 use crate::tactical_insights::TacticalInsight;
 use crate::tracker::{FrameTracks, TrackingResult};
-use crate::video_processor::{VideoFrame, VideoInfo};
+use crate::video_processor::{FrameAccess, FrameStore, VideoFrame, VideoInfo};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use log::info;
@@ -82,7 +82,7 @@ enum AnalysisMessage {
     VideoDownloaded(PathBuf),
     VideoLoaded {
         info: VideoInfo,
-        frames: Vec<VideoFrame>,
+        frames: Arc<FrameStore>,
     },
     DetectionsDone(Vec<FrameDetections>),
     TrackingDone(TrackingResult),
@@ -145,7 +145,8 @@ pub struct CoachApp {
     // Video state
     pub video_path: Option<PathBuf>,
     pub video_info: Option<VideoInfo>,
-    pub frames: Vec<VideoFrame>,
+    pub frames: Arc<FrameStore>,
+    display_frame: Option<VideoFrame>,
     pub current_frame_idx: usize,
     pub analysis_start_idx: usize,
     pub analysis_end_idx: usize,
@@ -257,7 +258,20 @@ fn send_pipeline_event(tx: &Sender<AnalysisMessage>, event: PipelineEvent) {
 
 impl CoachApp {
     pub fn current_frame(&self) -> Option<&VideoFrame> {
-        self.frames.get(self.current_frame_idx)
+        self.display_frame.as_ref()
+    }
+
+    fn refresh_display_frame(&mut self) {
+        if self.frames.is_empty() {
+            self.display_frame = None;
+            return;
+        }
+        let idx = self.current_frame_idx.min(self.frames.len() - 1);
+        self.current_frame_idx = idx;
+        let source = self.frames.source_index(idx);
+        if self.display_frame.as_ref().map(|frame| frame.index) != Some(source) {
+            self.display_frame = Some(self.frames.cloned_frame(idx));
+        }
     }
 
     pub fn analysis_range(&self) -> Option<(usize, usize)> {
@@ -336,17 +350,15 @@ impl CoachApp {
         if self.frames.is_empty() {
             return;
         }
-        if let Some(idx) = self
-            .frames
-            .iter()
-            .position(|frame| frame.index == frame_index)
+        if let Some(idx) =
+            (0..self.frames.len()).find(|&idx| self.frames.source_index(idx) == frame_index)
         {
             self.current_frame_idx = idx;
         } else {
             let mut best = 0usize;
             let mut best_dt = f64::MAX;
-            for (idx, frame) in self.frames.iter().enumerate() {
-                let dt = (frame.timestamp_secs - timestamp_secs).abs();
+            for idx in 0..self.frames.len() {
+                let dt = (self.frames.timestamp_secs(idx) - timestamp_secs).abs();
                 if dt < best_dt {
                     best_dt = dt;
                     best = idx;
@@ -409,8 +421,8 @@ impl CoachApp {
             if segment.end_idx < segment.start_idx {
                 std::mem::swap(&mut segment.start_idx, &mut segment.end_idx);
             }
-            segment.start_secs = self.frames[segment.start_idx].timestamp_secs;
-            segment.end_secs = self.frames[segment.end_idx].timestamp_secs;
+            segment.start_secs = self.frames.timestamp_secs(segment.start_idx);
+            segment.end_secs = self.frames.timestamp_secs(segment.end_idx);
         }
 
         trim.segments.sort_by_key(|segment| segment.start_idx);
@@ -423,8 +435,8 @@ impl CoachApp {
                     trim.segments[i].end_idx = trim.segments[i].start_idx;
                 }
                 trim.segments[i].start_secs =
-                    self.frames[trim.segments[i].start_idx].timestamp_secs;
-                trim.segments[i].end_secs = self.frames[trim.segments[i].end_idx].timestamp_secs;
+                    self.frames.timestamp_secs(trim.segments[i].start_idx);
+                trim.segments[i].end_secs = self.frames.timestamp_secs(trim.segments[i].end_idx);
             }
         }
     }
@@ -447,8 +459,8 @@ impl CoachApp {
             segments.push(crate::pitch_awareness::RelevantSegment {
                 start_idx: overlap_start - start_idx,
                 end_idx: overlap_end - start_idx,
-                start_secs: self.frames[overlap_start].timestamp_secs,
-                end_secs: self.frames[overlap_end].timestamp_secs,
+                start_secs: self.frames.timestamp_secs(overlap_start),
+                end_secs: self.frames.timestamp_secs(overlap_end),
                 avg_confidence: segment.avg_confidence,
                 enabled: segment.enabled,
             });
@@ -597,7 +609,8 @@ impl CoachApp {
         Self {
             video_path: None,
             video_info: None,
-            frames: Vec::new(),
+            frames: Arc::new(FrameStore::empty()),
+            display_frame: None,
             current_frame_idx: 0,
             analysis_start_idx: 0,
             analysis_end_idx: 0,
@@ -732,7 +745,8 @@ impl CoachApp {
     }
 
     fn reset_live_view(&mut self) {
-        self.frames.clear();
+        self.frames = Arc::new(FrameStore::empty());
+        self.display_frame = None;
         self.current_frame_idx = 0;
         self.frame_texture = None;
         self.video_info = None;
@@ -939,7 +953,11 @@ impl CoachApp {
     fn apply_live_snapshot(&mut self, snapshot: LiveAnalysisSnapshot) {
         self.analysis_state = AnalysisState::RunningDetection { progress: 0.0 };
         self.video_info = Some(snapshot.video_info.clone());
-        self.frames = vec![snapshot.frame.clone()];
+        self.frames = Arc::new(FrameStore::from_memory(
+            snapshot.video_info.clone(),
+            vec![snapshot.frame.clone()],
+        ));
+        self.display_frame = Some(snapshot.frame.clone());
         self.current_frame_idx = 0;
         self.analysis_start_idx = 0;
         self.analysis_end_idx = 0;
@@ -999,7 +1017,9 @@ impl CoachApp {
                     }
                     self.video_info = Some(info);
                     self.frames = frames;
+                    self.display_frame = None;
                     self.current_frame_idx = 0;
+                    self.refresh_display_frame();
                     self.analysis_start_idx = 0;
                     self.analysis_end_idx = self.frames.len().saturating_sub(1);
                     self.detections.clear();
@@ -1086,9 +1106,14 @@ impl CoachApp {
             tx.send(AnalysisMessage::StateUpdate(AnalysisState::LoadingVideo))
                 .ok();
 
-            match crate::video_processor::decode_all_frames(&path, Some(3000)) {
-                Ok((info, frames)) => {
-                    tx.send(AnalysisMessage::VideoLoaded { info, frames }).ok();
+            match crate::video_processor::open_frame_store(&path, None) {
+                Ok(store) => {
+                    let info = store.info().clone();
+                    tx.send(AnalysisMessage::VideoLoaded {
+                        info,
+                        frames: Arc::new(store),
+                    })
+                    .ok();
                     tx.send(AnalysisMessage::StateUpdate(AnalysisState::Idle))
                         .ok();
                 }
@@ -1275,7 +1300,7 @@ impl CoachApp {
                 return;
             }
         };
-        let frames = self.frames[start_idx..=end_idx].to_vec();
+        let frames = Arc::clone(&self.frames);
         let model_path = self.model_path.clone();
         let calibration = self.homography_calibration.clone();
         let conf_threshold = self.conf_threshold;
@@ -1297,8 +1322,10 @@ impl CoachApp {
                 let mut detect_config = detector_config;
                 detect_config.conf_threshold = conf_threshold;
                 detect_config.ball_conf_threshold = ball_conf_threshold;
-                if let Err(error) = crate::pipeline::analyse_loaded_frames(
-                    &frames,
+                let range =
+                    crate::video_processor::FrameRange::new(frames.as_ref(), start_idx, end_idx);
+                if let Err(error) = crate::pipeline::analyse_frames(
+                    &range,
                     fps,
                     &model_path,
                     detect_config,
@@ -1330,11 +1357,10 @@ impl CoachApp {
 
     /// Upload frame image to GPU texture
     fn update_frame_texture(&mut self, ctx: &egui::Context) {
-        if self.frames.is_empty() {
+        self.refresh_display_frame();
+        let Some(frame) = self.display_frame.as_ref() else {
             return;
-        }
-
-        let frame = &self.frames[self.current_frame_idx];
+        };
         let size = [frame.image.width() as usize, frame.image.height() as usize];
         let pixels: Vec<egui::Color32> = frame
             .image
@@ -1557,7 +1583,7 @@ impl eframe::App for CoachApp {
                             self.is_playing = false;
                         }
 
-                        let time = self.frames[self.current_frame_idx].timestamp_secs;
+                        let time = self.frames.timestamp_secs(self.current_frame_idx);
                         ui.label(format!("{:.2}s", time));
 
                         ui.separator();
@@ -1576,8 +1602,8 @@ impl eframe::App for CoachApp {
                         }
 
                         if let Some((start, end)) = self.analysis_range() {
-                            let start_time = self.frames[start].timestamp_secs;
-                            let end_time = self.frames[end].timestamp_secs;
+                            let start_time = self.frames.timestamp_secs(start);
+                            let end_time = self.frames.timestamp_secs(end);
                             ui.label(format!(
                                 "Analyze {:.2}s-{:.2}s ({} frames)",
                                 start_time,
