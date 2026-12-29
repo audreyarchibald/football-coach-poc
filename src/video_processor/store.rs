@@ -13,7 +13,7 @@ use log::info;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -136,14 +136,39 @@ impl FrameStore {
         }
 
         let dir = temp_store_dir()?;
+        match Self::write_video_cache(
+            path,
+            max_frames,
+            cache_capacity,
+            info,
+            frame_bytes,
+            dir.clone(),
+        ) {
+            Ok(store) => Ok(store),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
+    }
+
+    fn write_video_cache(
+        path: &Path,
+        max_frames: Option<u64>,
+        cache_capacity: usize,
+        info: VideoInfo,
+        frame_bytes: usize,
+        dir: PathBuf,
+    ) -> Result<Self> {
         let packed = dir.join("frames.rgb");
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .write(true)
             .read(true)
             .truncate(true)
             .open(&packed)
             .with_context(|| format!("Failed to create frame cache {}", packed.display()))?;
+        let mut file = BufWriter::new(file);
 
         let mut frames = Vec::new();
         decoder::decode_each(path, max_frames, |frame| {
@@ -348,6 +373,8 @@ impl FrameAccess for FrameStore {
 impl Drop for FrameStore {
     fn drop(&mut self) {
         if let Backend::Disk { dir, .. } = &self.backend {
+            // Close the read handle first so Windows can delete the cache directory.
+            *self.file.lock() = None;
             let _ = fs::remove_dir_all(dir);
         }
     }

@@ -83,6 +83,8 @@ enum AnalysisMessage {
     VideoLoaded {
         info: VideoInfo,
         frames: Arc<FrameStore>,
+        trim_suggestion: PitchTrimSuggestion,
+        auto_calibration: Option<crate::pitch_awareness::AutoPitchCalibration>,
     },
     DetectionsDone(Vec<FrameDetections>),
     TrackingDone(TrackingResult),
@@ -998,7 +1000,12 @@ impl CoachApp {
                     self.video_path = Some(path.clone());
                     self.load_video(path);
                 }
-                AnalysisMessage::VideoLoaded { info, frames } => {
+                AnalysisMessage::VideoLoaded {
+                    info,
+                    frames,
+                    trim_suggestion,
+                    auto_calibration,
+                } => {
                     info!("Video loaded: {} frames", frames.len());
                     if let Some(path) = &self.video_path {
                         match self
@@ -1029,12 +1036,11 @@ impl CoachApp {
                     self.mapper = None;
                     self.auto_pitch_ready = false;
                     self.scene_awareness = None;
-                    self.trim_suggestion =
-                        Some(detect_relevant_segments(&self.frames, 10, 0.42, 1.5, 20));
+                    self.trim_suggestion = Some(trim_suggestion);
                     self.homography_calibration = HomographyCalibration::default();
                     self.selected_reference_point = 0;
 
-                    if let Some(auto) = auto_calibrate_frames(&self.frames) {
+                    if let Some(auto) = auto_calibration {
                         self.scene_awareness = auto.scene.clone();
                         self.homography_calibration = auto.calibration;
                         self.auto_pitch_ready = self.homography_calibration.is_ready();
@@ -1109,9 +1115,17 @@ impl CoachApp {
             match crate::video_processor::open_frame_store(&path, None) {
                 Ok(store) => {
                     let info = store.info().clone();
+                    let frames = Arc::new(store);
+                    // Trim and pitch fit scan the clip. Do that here so a long
+                    // cache read does not freeze the window.
+                    let trim_suggestion =
+                        detect_relevant_segments(frames.as_ref(), 10, 0.42, 1.5, 20);
+                    let auto_calibration = auto_calibrate_frames(frames.as_ref());
                     tx.send(AnalysisMessage::VideoLoaded {
                         info,
-                        frames: Arc::new(store),
+                        frames,
+                        trim_suggestion,
+                        auto_calibration,
                     })
                     .ok();
                     tx.send(AnalysisMessage::StateUpdate(AnalysisState::Idle))
