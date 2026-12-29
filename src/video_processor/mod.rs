@@ -1,10 +1,15 @@
 // video_processor/mod.rs — Video decoding via ffmpeg-next
 
+pub mod access;
 pub mod decoder;
+pub mod store;
 
 use anyhow::Result;
 use image::RgbImage;
 use std::path::Path;
+
+pub use access::{FrameAccess, FrameRange};
+pub use store::FrameStore;
 
 /// Metadata about a loaded video
 #[derive(Debug, Clone)]
@@ -36,6 +41,11 @@ pub fn decode_all_frames(
     max_frames: Option<u64>,
 ) -> Result<(VideoInfo, Vec<VideoFrame>)> {
     decoder::decode_frames(path, max_frames)
+}
+
+/// Decode a clip into a bounded-memory frame store.
+pub fn open_frame_store(path: &Path, max_frames: Option<u64>) -> Result<FrameStore> {
+    FrameStore::open_video(path, max_frames)
 }
 
 /// Decode frames at a specific interval (e.g., every Nth frame for analysis)

@@ -1,9 +1,9 @@
 // analysis_cli.rs — Run the coach analysis without opening the window.
 //
 // `football-coach-poc --analyze --video clip.mp4 --output report.json`
-// decodes the clip (3,000 frames at most, the same cap as Load Video), fits
-// the pitch, and runs the same pipeline as Run Analysis. It prints the Events
-// tab text and can save annotated frames.
+// decodes the clip into a bounded-memory frame cache, fits the pitch, and
+// runs the same pipeline as Run Analysis. It prints the Events tab text and
+// can save annotated frames.
 
 use crate::detection::config::{
     finalize_for_model, load_config_file, resolve_model_path, selection_warning,
@@ -17,13 +17,11 @@ use crate::pitch_mapping::{
     CalibrationBasis, HomographyCalibration, PitchMapper, Point2D, PITCH_LENGTH, PITCH_WIDTH,
 };
 use crate::tracker::{FrameTracks, TrackedObject, TrackingResult};
-use crate::video_processor::{decode_all_frames, VideoFrame};
+use crate::video_processor::{open_frame_store, FrameAccess, FrameStore};
 use anyhow::{anyhow, Context, Result};
 use image::{Rgb, RgbImage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-const LOAD_FRAME_CAP: u64 = 3000;
 
 pub fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -32,20 +30,26 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let video = flag(args, "--video").ok_or_else(|| anyhow!("{}", usage()))?;
     let output = flag(args, "--output").ok_or_else(|| anyhow!("{}", usage()))?;
-    let max_frames: u64 = flag(args, "--max-frames")
-        .unwrap_or_else(|| LOAD_FRAME_CAP.to_string())
-        .parse()
-        .context("--max-frames must be a positive integer")?;
-    if max_frames == 0 {
-        return Err(anyhow!("--max-frames must be at least 1"));
-    }
+    let max_frames = match flag(args, "--max-frames") {
+        Some(value) => {
+            let parsed: u64 = value
+                .parse()
+                .context("--max-frames must be a positive integer")?;
+            if parsed == 0 {
+                return Err(anyhow!("--max-frames must be at least 1"));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
 
     let (config, model_path) = resolve_detector(args)?;
     let video_path = PathBuf::from(&video);
-    let (info, frames) = decode_all_frames(&video_path, Some(max_frames))?;
+    let frames = open_frame_store(&video_path, max_frames)?;
     if frames.is_empty() {
         return Err(anyhow!("The video decoded to zero frames"));
     }
+    let info = frames.info().clone();
 
     let mut calibration = HomographyCalibration::default();
     if let Some(auto) = auto_calibrate_frames(&frames) {
@@ -54,7 +58,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let trim = detect_relevant_segments(&frames, 10, 0.42, 1.5, 20);
     let use_trim = !args.iter().any(|arg| arg == "--no-trim");
 
-    let analysis = crate::pipeline::analyse_loaded_frames(
+    let analysis = crate::pipeline::analyse_frames(
         &frames,
         info.fps,
         &model_path,
@@ -139,7 +143,7 @@ fn resolve_detector(
 fn print_report(
     video: &Path,
     info: &crate::video_processor::VideoInfo,
-    frames: &[VideoFrame],
+    frames: &FrameStore,
     analysis: &crate::pipeline::LoadedClipAnalysis,
 ) {
     let decoded = frames.len();
@@ -179,14 +183,16 @@ fn print_report(
     );
     let mut widths = Vec::new();
     let step = (frames.len() / 8).max(1);
-    for frame in frames.iter().step_by(step) {
-        if let Some(width) = crate::pitch_awareness::estimated_pitch_width_at(
-            &frame.image,
-            &analysis.mapper,
-            frame.index,
-        ) {
-            widths.push(width);
-        }
+    for index in (0..frames.len()).step_by(step) {
+        frames.with_frame(index, |frame| {
+            if let Some(width) = crate::pitch_awareness::estimated_pitch_width_at(
+                &frame.image,
+                &analysis.mapper,
+                frame.index,
+            ) {
+                widths.push(width);
+            }
+        });
     }
     if !widths.is_empty() {
         widths.sort_by(|a, b| a.total_cmp(b));
@@ -544,14 +550,14 @@ fn count_detections(detections: &[FrameDetections]) -> (usize, usize, usize, usi
 
 fn save_annotations(
     dir: &Path,
-    frames: &[VideoFrame],
+    frames: &FrameStore,
     analysis: &crate::pipeline::LoadedClipAnalysis,
 ) -> Result<()> {
-    let by_index = frame_map(frames);
     for secs in [2.0, 4.2, 10.0, 18.0, 26.0] {
-        let Some(frame) = nearest_frame(frames, secs) else {
+        let Some(store_index) = nearest_frame_index(frames, secs) else {
             continue;
         };
+        let frame = frames.cloned_frame(store_index);
         let Some(dets) = analysis
             .detections
             .iter()
@@ -598,9 +604,12 @@ fn save_annotations(
     }
     let keep = spread_moments(&moments, 6);
     for (name, frame_index) in keep {
-        let Some(frame) = by_index.get(&frame_index).copied() else {
+        let Some(store_index) =
+            (0..frames.len()).find(|&index| frames.source_index(index) == frame_index)
+        else {
             continue;
         };
+        let frame = frames.cloned_frame(store_index);
         let Some(tracks) = analysis
             .tracking
             .frame_tracks
@@ -644,15 +653,11 @@ fn spread_moments(moments: &[(String, u64)], limit: usize) -> Vec<(String, u64)>
     kept
 }
 
-fn frame_map(frames: &[VideoFrame]) -> HashMap<u64, &VideoFrame> {
-    frames.iter().map(|frame| (frame.index, frame)).collect()
-}
-
-fn nearest_frame(frames: &[VideoFrame], secs: f64) -> Option<&VideoFrame> {
-    frames.iter().min_by(|a, b| {
-        (a.timestamp_secs - secs)
+fn nearest_frame_index(frames: &FrameStore, secs: f64) -> Option<usize> {
+    (0..frames.len()).min_by(|&a, &b| {
+        (frames.timestamp_secs(a) - secs)
             .abs()
-            .total_cmp(&(b.timestamp_secs - secs).abs())
+            .total_cmp(&(frames.timestamp_secs(b) - secs).abs())
     })
 }
 
@@ -968,7 +973,7 @@ fn usage() -> &'static str {
     "\
 Run the full coach analysis without opening a window.
 
-  football-coach-poc --analyze --video CLIP.mp4 --output report.json [--profile auto|football|coco] [--annotate DIR] [--max-frames 3000] [--no-trim]
+  football-coach-poc --analyze --video CLIP.mp4 --output report.json [--profile auto|football|coco] [--annotate DIR] [--max-frames N] [--no-trim]
 
-This is the same path as Run Analysis: auto-trim of tactical wide shots, the pitch fit from load, tracking, possession, pressing, and the Events tab passes and shots. The JSON file is the Export JSON payload. --annotate writes a few frames with boxes and a top-down pitch. The window is not opened."
+This is the same path as Run Analysis: auto-trim of tactical wide shots, the pitch fit from load, tracking, possession, pressing, and the Events tab passes and shots. The JSON file is the Export JSON payload. --annotate writes a few frames with boxes and a top-down pitch. The window is not opened. By default the whole clip is decoded into a temporary frame cache; --max-frames stops after N frames."
 }

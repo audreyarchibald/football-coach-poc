@@ -55,7 +55,7 @@ cargo run --release -- --count --video clip.mp4 --frames 40 --profile football
 cargo run --release -- --count --video clip.mp4 --frames 40 --profile coco
 ```
 
-Run the full coach analysis (tracking, pitch fit, possession, pressing, passes and shots) without opening the window. The JSON file is the same payload as **Export JSON**. Auto-trim stays on, matching the button. `--no-trim` keeps every decoded frame. The loader still stops at 3,000 frames.
+Run the full coach analysis (tracking, pitch fit, possession, pressing, passes and shots) without opening the window. The JSON file is the same payload as **Export JSON**. Auto-trim stays on, matching the button. `--no-trim` keeps every decoded frame. The loader writes frames to a temporary cache and by default reads the whole clip. `--max-frames N` stops after N frames.
 
 ```bash
 cargo run --release -- --analyze --video clip.mp4 --output report.json --profile football

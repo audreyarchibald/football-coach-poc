@@ -35,6 +35,21 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
 
 /// Decode all (or up to max_frames) frames from the video
 pub fn decode_frames(path: &Path, max_frames: Option<u64>) -> Result<(VideoInfo, Vec<VideoFrame>)> {
+    let mut frames = Vec::new();
+    let info = decode_each(path, max_frames, |frame| {
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok((info, frames))
+}
+
+/// Decode frames one at a time. The callback can drop each image immediately,
+/// which is how a long clip is written to the disk cache without holding every
+/// RGB frame in memory.
+pub fn decode_each<F>(path: &Path, max_frames: Option<u64>, mut on_frame: F) -> Result<VideoInfo>
+where
+    F: FnMut(VideoFrame) -> Result<()>,
+{
     let info = probe(path)?;
     info!(
         "Decoding video: {}x{} @ {:.1} fps, {:.1}s",
@@ -69,14 +84,13 @@ pub fn decode_frames(path: &Path, max_frames: Option<u64>) -> Result<(VideoInfo,
         ffmpeg_next::software::scaling::Flags::BILINEAR,
     )?;
 
-    let mut frames = Vec::new();
     let mut frame_index: u64 = 0;
     let max = max_frames.unwrap_or(u64::MAX);
 
     let receive_and_process = |decoder: &mut ffmpeg_next::decoder::Video,
                                scaler: &mut ffmpeg_next::software::scaling::Context,
-                               frames: &mut Vec<VideoFrame>,
-                               frame_index: &mut u64|
+                               frame_index: &mut u64,
+                               on_frame: &mut F|
      -> Result<bool> {
         let mut decoded = ffmpeg_next::util::frame::video::Video::empty();
         while decoder.receive_frame(&mut decoded).is_ok() {
@@ -105,11 +119,11 @@ pub fn decode_frames(path: &Path, max_frames: Option<u64>) -> Result<(VideoInfo,
 
             let timestamp = decoded.pts().unwrap_or(0) as f64 * time_base;
 
-            frames.push(VideoFrame {
+            on_frame(VideoFrame {
                 index: *frame_index,
                 timestamp_secs: timestamp,
                 image: img,
-            });
+            })?;
 
             if *frame_index % 100 == 0 {
                 debug!("Decoded frame {}", frame_index);
@@ -122,7 +136,7 @@ pub fn decode_frames(path: &Path, max_frames: Option<u64>) -> Result<(VideoInfo,
     for (stream, packet) in ictx.packets() {
         if stream.index() == video_stream_index {
             decoder.send_packet(&packet)?;
-            if receive_and_process(&mut decoder, &mut scaler, &mut frames, &mut frame_index)? {
+            if receive_and_process(&mut decoder, &mut scaler, &mut frame_index, &mut on_frame)? {
                 break;
             }
         }
@@ -130,10 +144,10 @@ pub fn decode_frames(path: &Path, max_frames: Option<u64>) -> Result<(VideoInfo,
 
     // Flush decoder
     decoder.send_eof()?;
-    let _ = receive_and_process(&mut decoder, &mut scaler, &mut frames, &mut frame_index);
+    let _ = receive_and_process(&mut decoder, &mut scaler, &mut frame_index, &mut on_frame);
 
-    info!("Decoded {} frames total", frames.len());
-    Ok((info, frames))
+    info!("Decoded {} frames total", frame_index);
+    Ok(info)
 }
 
 /// Decode every Nth frame (for faster analysis)

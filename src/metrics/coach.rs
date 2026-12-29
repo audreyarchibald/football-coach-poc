@@ -6,7 +6,7 @@ use crate::metrics::team_color::{
 use crate::pitch_mapping::PitchMapper;
 use crate::pitch_mapping::{pitch_distance, PitchArea, Point2D, PITCH_LENGTH};
 use crate::tracker::TrackingResult;
-use crate::video_processor::VideoFrame;
+use crate::video_processor::FrameAccess;
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -292,7 +292,7 @@ pub struct CoachMetrics {
 pub fn compute_coach_metrics(
     tracking: &TrackingResult,
     mapper: &PitchMapper,
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
     player_positions: &HashMap<u32, Vec<TimedPosition>>,
     dominant_areas: &HashMap<u32, PitchArea>,
 ) -> CoachMetrics {
@@ -338,10 +338,12 @@ pub fn compute_coach_metrics(
 
 fn collect_track_color_signatures(
     tracking: &TrackingResult,
-    frames: &[VideoFrame],
+    frames: &(impl FrameAccess + ?Sized),
 ) -> HashMap<u32, Vec<ColorSignature>> {
-    let frame_lookup: HashMap<u64, &VideoFrame> =
-        frames.iter().map(|frame| (frame.index, frame)).collect();
+    let mut frame_lookup: HashMap<u64, usize> = HashMap::new();
+    for index in 0..frames.len() {
+        frame_lookup.insert(frames.source_index(index), index);
+    }
     let mut appearances: HashMap<u32, Vec<(u64, crate::detection::BBox)>> = HashMap::new();
     for frame_tracks in &tracking.frame_tracks {
         for track in &frame_tracks.tracks {
@@ -373,12 +375,12 @@ fn collect_track_color_signatures(
                 slot * (count - 1) / (take - 1)
             };
             let (frame_index, bbox) = observations[index];
-            let Some(frame) = frame_lookup.get(&frame_index) else {
+            let Some(&store_index) = frame_lookup.get(&frame_index) else {
                 continue;
             };
-            if let Some(signature) =
+            if let Some(signature) = frames.with_frame(store_index, |frame| {
                 extract_jersey_signature(&frame.image, bbox.x1, bbox.y1, bbox.x2, bbox.y2)
-            {
+            }) {
                 signatures.entry(track_id).or_default().push(signature);
             }
         }
